@@ -76,6 +76,10 @@ Updated 2026-10-13. Statuses are facts about trackers, not aspirations.
 
 ## Milestones ahead (smallest effective first)
 
+- **Guest isolation spike (2026-12-10):** [inventory, matrix and proposal](guest-isolation-spike.md).
+  Offline evidence checks implemented; all physical boundaries NOT VERIFIED
+  (coordinator resolution unavailable). Independent of guest-uplink work.
+
 1. **Enforce behavior at publication** — implemented as module
    [#924](https://github.com/OpenTollGate/tollgate-module-basic-go/pull/924)
    (open, pending sign-off): the fail-closed happy-path gate inside the
