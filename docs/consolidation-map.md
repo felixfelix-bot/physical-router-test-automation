@@ -76,6 +76,11 @@ Updated 2026-10-13. Statuses are facts about trackers, not aspirations.
 
 ## Milestones ahead (smallest effective first)
 
+Guest-supplied uplink acceptance: [hardware-gated lane](guest-uplink-lane.md)
+adds measured policy, failover/accounting, payout replay/concurrency and tunnel
+exit checks. **NOT VERIFIED**: the deployed-runtime adapter and reserved physical
+AP/incumbent/VPS experiment are still missing; skips are not fleet evidence.
+
 1. **Enforce behavior at publication** — implemented as module
    [#924](https://github.com/OpenTollGate/tollgate-module-basic-go/pull/924)
    (open, pending sign-off): the fail-closed happy-path gate inside the
