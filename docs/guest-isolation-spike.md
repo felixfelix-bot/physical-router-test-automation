@@ -1,6 +1,7 @@
 # Guest isolation: bounded research spike
 
 Status: **proposal; physical dataplane NOT VERIFIED** (2026-12-10).
+Unblock plan, dongle decision and test matrix: `docs/ROADMAP-two-client-isolation-testing.md`.
 Independent of guest-uplink work; no product settings, CI gates, deployment,
 wallets or hardware changed. Operational identifiers and raw local logs are
 intentionally excluded from this public document.

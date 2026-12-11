@@ -77,6 +77,7 @@ Updated 2026-10-13. Statuses are facts about trackers, not aspirations.
 ## Milestones ahead (smallest effective first)
 
 - **Guest isolation spike (2026-12-10):** [inventory, matrix and proposal](guest-isolation-spike.md).
+- **Two-client isolation roadmap (2026-12-11):** [unblock plan, dongle decision and test matrix](ROADMAP-two-client-isolation-testing.md).
   Offline evidence checks implemented; all physical boundaries NOT VERIFIED
   (coordinator resolution unavailable). Independent of guest-uplink work.
 
