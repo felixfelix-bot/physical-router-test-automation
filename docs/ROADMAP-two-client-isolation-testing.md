@@ -49,19 +49,44 @@ decision. It can therefore never detect a router-side leak, which is the only th
 know. This is the single most important constraint in this document: **the two stations must be
 independent hardware, ideally from different driver families.**
 
-## 2. Decision: add one USB Wi-Fi adapter, not a lab route
+## 2. Decision: use a fleet router as client B — the dongle is the fallback
 
-Two unblocks were considered.
+Three unblocks were considered. **The first was tried on hardware and works.**
 
-**Rejected for now — route to the labgrid coordinator (`192.168.13.0/24`).** Would enable the
-existing reservation system and any future hardware lane, but it is blocked at the network
-layer (no route from this host; traffic dies at the default gateway), it needs someone with
-authority over that segment, and it still would not create a second client radio unless a
-client device with its own radio was also enrolled and physically present.
+**Chosen — a second OpenWrt router from the fleet as the second station.** Measured
+2026-12-11 on the bench NR7101: a COMFAST CF-WR632AX joined an AP created on the bench
+router (`TollGate-ISO-A`) as a station (`mode=sta`, `network=wwan`) and ARP to the bench
+router's bridge address resolved `REACHABLE`. That is L2 forwarding across the wireless
+link, observed, not assumed. Cost: zero.
 
-**Chosen — one USB Wi-Fi adapter on the bench bastion.** It converts the existing cabled bench
-router into a complete two-client rig at the cost of one inexpensive dongle, needs no network
-changes, and gives driver-family diversity the moment it differs from the host's `iwlwifi`.
+The operational detail that made it work is worth recording, because the first attempt
+failed: a station interface on OpenWrt must be attached to a network that is **not** the
+AP's bridge (`network=wwan`, not `network=lan`), and the `device` must be the radio that
+actually carries the band in use (`radio0` was 2.4 GHz here, `radio1` 5 GHz). With
+`network=lan` the interface was created by netifd but never associated.
+
+**The real exclusion rule, learned the hard way — one radio cannot both serve and scan.**
+dq05 has a single `rtw89` radio already associated to `hermes-lan` on **channel 11**
+(2462 MHz). It could *list* `TollGate-ISO-A` on channel 1 (2412 MHz) via a scan, but it
+could never associate, because a single-radio station pinned to ch11 cannot operate on
+ch1. NetworkManager reported this accurately as `The Wi-Fi network could not be found`
+even while the SSID appeared in the scan list. A candidate client device therefore needs
+**either two radios or a non-Wi-Fi uplink**, which is exactly why the two-radio COMFAST
+qualified and the one-radio laptops did not. Note this is a *different* constraint from
+§1.4: §1.4 forbids two clients on one radio because the driver may mask a router leak;
+this is a pure feasibility limit on a device that is simultaneously using its radio
+for its own uplink.
+
+**Rejected for now — route to the labgrid coordinator (`192.168.13.0/24`).** Would enable
+the existing reservation system and any future hardware lane, but it is blocked at the
+network layer (no route from this host; traffic dies at the default gateway), it needs
+someone with authority over that segment, and it still would not create a second client
+radio unless a client device with its own radio was also enrolled and physically present.
+
+**Fallback — one USB Wi-Fi adapter on the bench bastion.** Still the cheapest way to get
+*different-driver-family* evidence if a fleet router with two radios and a wired uplink
+is not available. It needs no network changes and gives family diversity the moment it
+differs from the host's `iwlwifi`. Keep this as the fallback rather than the plan.
 
 Selection criteria, in priority order:
 
@@ -79,19 +104,20 @@ Selection criteria, in priority order:
 | BrosTrend AX9L or similar `mt7921au` | MT7921AU / `mt7921u` | 2.4 + 5 + 6 GHz | €25–35 |
 | ALFA AWUS036ACM | MT7612U / `mt76x2u` | 2.4 + 5 GHz | €45–55 |
 
-The Archer T3U Plus is the recommendation: cheapest that satisfies every criterion, in-kernel
-`rtw88`, a different family from the host's Intel adapter, and available from German retailers.
-The MediaTek option is the fallback if the Realtek part is out of stock; it adds 6 GHz, which is
-useful only if a future router under test has a 6 GHz radio.
+The Archer T3U Plus is the fallback recommendation: cheapest that satisfies every criterion,
+in-kernel `rtw88`, a different family from the host's Intel adapter, and available from German
+retailers. The MediaTek option is next if the Realtek part is out of stock; it adds 6 GHz, which
+is useful only if a future router under test has a 6 GHz radio.
 
 Purchase is an operator action. Nothing in this repository may order hardware.
 
-## 3. What the rig will look like once the adapter exists
+## 3. What the rig will look like once the second station exists
 
 ```
    bench bastion (x280, cabled to the router's LAN)
-     ├── wlp59s0   iwlwifi   → station on SSID-A     (driver family 1)
-     └── wlanX     rtw88     → station on SSID-B     (driver family 2)
+     └── wlp59s0   iwlwifi   → station on SSID-A     (driver family 1)
+   fleet router (COMFAST CF-WR632AX, two radios, wired uplink)
+     └── phy0-sta0 rtw88     → station on SSID-A     (driver family 2)
                   │
                   │  radio, 2.4 GHz channel 1
                   ▼
@@ -102,6 +128,16 @@ Purchase is an operator action. Nothing in this repository may order hardware.
 
 Both stations get addresses on the router's LAN, so the test is a plain L2/L3 reachability
 question between two hosts — no macvlan, no namespaces, no simulated radios.
+
+The two clients are deliberately **different driver families** (`iwlwifi` and `rtw88`) and,
+just as importantly, **different boxes**. Separate boxes make the result stronger than two
+interfaces on one host: there is no shared network stack that could deliver a packet locally
+and make a router-side leak look like a success.
+
+Client B needs **two radios or a non-Wi-Fi uplink**. It uses one radio to associate to the
+test AP and keeps its management path over the wired uplink, so the rig stays controllable
+while under test. A one-radio laptop that is already associated elsewhere cannot serve as
+client B (see §7).
 
 **Do not use macvlan.** A real station cannot present a second MAC through an AP association,
 so a wired macvlan rig cannot walk the wireless path at all. That was measured previously and
@@ -117,12 +153,14 @@ produced both a reachability result **and** its matching positive control.
 
 | id | control | expected |
 |---|---|---|
-| C1 | both stations associate and obtain DHCP leases | both up |
+| C1 | both stations associate to the same AP and each has an address on its LAN (DHCP lease **or** an explicit static address — the bench AP has no DHCP server on a freshly created interface, so static is normal) | both up |
 | C2 | with `isolate=0` on the APs, station A reaches a listener on station B (ARP, ICMP, TCP) | **reachable** |
 | C3 | with `isolate=1`, C2 is repeated | **unreachable** |
 
 C2 is the load-bearing control. If C2 fails, the rig is broken and every isolation result in
 that session is void. C3 proves the test can detect isolation when it is genuinely configured.
+Association alone is not C1: an AP's station dump can retain a **stale entry** for a device
+that has since gone away. Always confirm the device's own `iw link` says it is connected.
 
 ### 4.2 Isolation cells
 
@@ -166,22 +204,36 @@ Consistent with `docs/engineering-policy.md` and the existing simulator lane:
 
 ## 6. Order of work
 
+The second station already exists — no purchase required to start.
+
 | step | action | blocked on |
 |---|---|---|
-| 1 | Order the Archer T3U Plus (operator) | nothing |
-| 2 | Attach it to the bench bastion; confirm `rtw88_8822bu` binds and `iw list` shows managed mode | step 1 |
-| 3 | Re-run controls C1–C3 | step 2 |
-| 4 | Run I1–I3, IPv4 then IPv6 | step 3 |
-| 5 | Run I4–I6 | step 4 |
-| 6 | Update the evidence matrix with real results, publish | step 5 |
+| 1 | Put a two-radio, wired-uplink fleet router (COMFAST CF-WR632AX) on the bench as client B — **done once, see §2** | nothing |
+| 2 | Re-create the bench AP and bring client B up as a station on it; assert association **and** ARP (§7) | step 1 |
+| 3 | Bring the bastion's `wlp59s0` up as client A. Note: netplan/`systemd-networkd` owns this radio, not NetworkManager — use exactly one manager | step 2 |
+| 4 | Run controls C1–C3 | step 3 |
+| 5 | Run I1–I3, IPv4 then IPv6 | step 4 |
+| 6 | Run I4–I6 | step 5 |
+| 7 | Update the evidence matrix with real results, publish | step 6 |
+| 8 | *Fallback only* — if no suitable router exists, order the Archer T3U Plus and treat it as client B | step 1 failing |
 
-Steps 3–6 are approximately an hour of work in total once the adapter is attached. Nothing
-before step 6 justifies any statement that guest isolation works.
+Steps 4–7 are approximately an hour of work in total. Nothing before step 7 justifies any
+statement that guest isolation works.
 
 ## 7. What is true today
 
 - The default two-SSID configuration on the bench router is **not** isolated: both APs in one
   bridge, `isolate` unset. **Configuration-level finding.**
-- **No dataplane isolation test has been run.** All isolation cells are `NOT_VERIFIED`.
-- The blocker is a hardware one: a second independent client radio, which this roadmap prices at
-  roughly €13–16 and one USB port.
+- **A fleet OpenWrt router works as the second station.** Measured 2026-12-11: COMFAST CF-WR632AX
+  associated to an AP on the bench NR7101 and its ARP entry for the bench bridge address reached
+  `REACHABLE`. That is observed L2 forwarding, and it means the hardware blocker this roadmap
+  previously priced at €13–16 **no longer exists**.
+- **ICMP and TCP to the bench router itself were refused, while ARP succeeded.** Those refusals
+  come from the router's own firewall, not from client isolation, and must never be recorded as
+  an isolation result. Client-to-client reachability is the only thing the matrix measures.
+- **Client-to-client isolation has still not been measured.** All isolation cells remain
+  `NOT_VERIFIED`. The blocker is no longer hardware; it is bringing both clients to association
+  and a lease in the same session.
+- **A one-radio device cannot be client B if it is already associated on another channel.** dq05
+  (`rtw89`, single radio, on ch11 serving its own uplink) listed the ch1 test SSID in a scan but
+  could never join it. Candidate clients need two radios or a wired uplink.
