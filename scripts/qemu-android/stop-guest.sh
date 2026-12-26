@@ -9,9 +9,15 @@ set -euo pipefail
 
 HOST="${1:-${FIPS_QEMU_HOST:-t440}}"
 SERIAL="${2:-${PHONE_EXIT_SERIAL:-emulator-5554}}"
-SDK="${FIPS_QEMU_SDK:-\$HOME/android-sdk}"
-
 remote() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- "$@"; }
+
+# Absolute remote SDK path (see start-guest.sh for why $HOME cannot be passed
+# through literally).
+if [ -z "${FIPS_QEMU_SDK:-}" ]; then
+    SDK="$(remote 'echo $HOME')/android-sdk"
+else
+    SDK="$FIPS_QEMU_SDK"
+fi
 
 echo "  stopping ${SERIAL} on ${HOST}"
 remote "PATH='${SDK}/platform-tools:'\$PATH adb -s '${SERIAL}' emu kill" 2>/dev/null || true

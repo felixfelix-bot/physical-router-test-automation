@@ -36,6 +36,8 @@ RESULTS="${FIPS_QEMU_RESULTS:-results/qemu-android}"
 AVD="${FIPS_QEMU_AVD:-prta-fips-guest}"
 SERIAL="${PHONE_EXIT_SERIAL:-emulator-5554}"
 DESTINATION="${FIPS_QEMU_DESTINATION:-}"
+REMOTE_VENV="${FIPS_QEMU_VENV:-$HOME/.prta-lane-venv}"
+REMOTE_PYTHON="${FIPS_QEMU_PYTHON:-${REMOTE_VENV}/bin/python}"
 
 mkdir -p "$RESULTS"
 
@@ -45,6 +47,7 @@ echo "  guest:       ${SERIAL} (QEMU/Android VM)"
 echo "  sdk:         ${SDK}"
 echo "  results:     ${RESULTS}"
 echo "  destination: ${DESTINATION:-<unset>}"
+echo "  python:      ${REMOTE_PYTHON} on ${HOST}"
 echo "  NOTE: this is an emulator venue. It can prove client behavior and"
 echo "        exit-side receipt. It CANNOT prove physical radio behavior."
 if [ "$DESTINATION" = "10.0.2.2" ]; then
@@ -67,27 +70,84 @@ scripts/qemu-android/start-guest.sh "$HOST" "$AVD" "$SERIAL" "$RESULTS"
 echo "== pytest: phone-exit acceptance =="
 # The lane runs on the remote host, where adb and the guest are. The tests are
 # rsynced with the worktree so the remote run is the exact local tree.
-REMOTE_TREE="\$(mktemp -d)/prta"
+#
+# The remote paths are resolved to absolute values up front, not left as
+# "$HOME/...": a literal $HOME in a remote path or in a single-quoted env
+# assignment reaches Python unexpanded, which produced
+# "pinned demo APK missing: $HOME/prta-lane-run/..." and an rsync into a
+# directory literally named "$HOME".
+REMOTE_HOME="$(ssh -o BatchMode=yes "$HOST" -- 'echo $HOME')"
+if [ -z "$REMOTE_HOME" ]; then
+    echo "run-lane: could not determine \$HOME on ${HOST}" >&2
+    exit 4
+fi
+REMOTE_TREE="${REMOTE_HOME}/prta-lane-run"
 ssh -o BatchMode=yes "$HOST" -- "mkdir -p '$REMOTE_TREE'"
-rsync -a --delete --exclude '.git' --exclude 'results' --exclude '.venv' \
+rsync -a --exclude '.git' --exclude 'results' --exclude '.venv' \
+      --exclude '__pycache__' \
       ./ "$HOST:$REMOTE_TREE/"
 
+# The APK lives on the host running this script; the tests run on the lane
+# host. A path only valid locally makes the suite error with
+# "pinned demo APK missing" on a host that never had the file.
+REMOTE_APK="${FIPS_QEMU_APK:-$HOME/.cache/fips-phone-exit-demo-v0.17.0-demo.1.apk}"
+if [ -f "$REMOTE_APK" ]; then
+    APK_BASENAME="$(basename "$REMOTE_APK")"
+    rsync -a "$REMOTE_APK" "$HOST:$REMOTE_TREE/$APK_BASENAME"
+    REMOTE_APK_PATH="${REMOTE_TREE}/${APK_BASENAME}"
+else
+    echo "run-lane: no APK at ${REMOTE_APK}; the lane will report it missing" >&2
+    REMOTE_APK_PATH="$REMOTE_APK"
+fi
+
+# FIPS_QEMU_LANE must cross into the remote environment. Without it every test
+# in the module skips (the rail is inert by design) and the run still exits 0 —
+# a green result for a run that exercised nothing.
 set +e
+RUN_LOG="$(mktemp)"
 ssh -o BatchMode=yes "$HOST" -- "cd '$REMOTE_TREE' && \
     PATH='${SDK}/platform-tools:'\$PATH \
     ANDROID_SDK_ROOT='${SDK}' ANDROID_AVD_HOME='\$HOME/.android/avd' \
+    FIPS_QEMU_LANE=1 \
     PHONE_EXIT_SERIAL='${SERIAL}' \
     FIPS_QEMU_VENUE=qemu FIPS_QEMU_HOST='${HOST}' \
     FIPS_QEMU_DESTINATION='${DESTINATION}' \
     FIPS_QEMU_CHECK_GATE='${FIPS_QEMU_CHECK_GATE:-}' \
     TOLLGATE_GATE_URL='${TOLLGATE_GATE_URL:-}' \
     FIPS_QEMU_EXIT_URL='${FIPS_QEMU_EXIT_URL:-}' \
-    ${FIPS_QEMU_APK:+PHONE_EXIT_APK='${FIPS_QEMU_APK}'} \
+    ${FIPS_QEMU_APK:+PHONE_EXIT_APK='${REMOTE_APK_PATH}'} \
     ${FIPS_QEMU_APK_SHA256:+PHONE_EXIT_APK_SHA256='${FIPS_QEMU_APK_SHA256}'} \
-    python3 -m pytest tests/phone/test_qemu_android_fips_lane.py -v \
-      -p no:cacheprovider --results='${RESULTS}'"
-RC=$?
+    '${REMOTE_PYTHON}' -m pytest tests/phone/test_qemu_android_fips_lane.py -v \
+      -p no:cacheprovider --results='${RESULTS}'" 2>&1 | tee "$RUN_LOG"
+RC=${PIPESTATUS[0]}
 set -e
+
+echo "== verdict =="
+python3 - "$RUN_LOG" <<'PY' || RC=1
+import sys
+sys.path.insert(0, ".")
+from lib.android_qemu_lane import summarize_run
+
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+verdict = summarize_run(text)
+print(f"  passed={verdict.passed} failed={verdict.failed} "
+      f"errors={verdict.errors} skipped={verdict.skipped}")
+if not verdict.summary_found:
+    print("run-lane: no pytest summary line; treating as failure", file=sys.stderr)
+    raise SystemExit(1)
+if not verdict.ran:
+    print(
+        "run-lane: every test skipped, so this run exercised nothing. Refusing "
+        "to report success — check FIPS_QEMU_LANE reached the host and the "
+        "guest was attached.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+if not verdict.is_pass():
+    print("run-lane: the lane reported failures", file=sys.stderr)
+    raise SystemExit(1)
+PY
+rm -f "$RUN_LOG"
 
 echo "== collect evidence =="
 rsync -a "$HOST:$REMOTE_TREE/${RESULTS}/" "$RESULTS/" 2>/dev/null || true

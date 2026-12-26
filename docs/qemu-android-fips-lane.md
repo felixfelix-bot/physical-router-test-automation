@@ -65,9 +65,37 @@ Then:
 scripts/qemu-android/provision-host.sh <host>
 ```
 
-which is idempotent: it verifies KVM, reports any missing SDK component (and
-only calls `sdkmanager` when the host can reach the repository), and creates the
-AVD.
+which is idempotent: it verifies KVM, provisions the remote interpreter (below),
+reports any missing SDK component (and only calls `sdkmanager` when the host can
+reach the repository), and creates the AVD.
+
+### The remote interpreter
+
+The lane host is a KVM box, not a Python dev box. It typically has **no pytest**
+and **no route to PyPI**, so `python3 -m pytest` there dies with
+`No module named pytest` *after* the guest has booted. `provision-host.sh`
+therefore provisions a venv at `~/.prta-lane-venv` and refuses to call the host
+ready until `import pytest` succeeds.
+
+A venv is not relocatable in general. The one used here was built with
+`/usr/bin/python3.12` (the same interpreter the host has) and rsynced in:
+
+```sh
+/usr/bin/python3.12 -m venv .prta-lane-venv
+.prta-lane-venv/bin/pip install pytest pytest-timeout PyYAML requests cbor2 \
+    coincurve httpx pyserial Pillow websocket-client \
+    pytest-html pytest-json-report pytest-rerunfailures
+rsync -a .prta-lane-venv/ <host>:~/.prta-lane-venv/
+```
+
+### Reaching the guest
+
+Do **not** plan on driving the guest's adb server from another machine over an
+ssh tunnel. The fleet's managed sshd config
+(`/etc/ssh/sshd_config.d/00-hermes-keys-only.conf`) sets `AllowTcpForwarding no`
+on these hosts, so `ssh -L` fails with
+`channel 1: open failed: administratively prohibited`. The lane runs pytest **on
+the lane host**, which is why the interpreter has to exist there.
 
 ## Running the lane
 
@@ -79,15 +107,40 @@ FIPS_QEMU_APK_SHA256=61b4ea3a0097ac2d740d99f8b451b829e2aa6815d3f3a06c262088f50dd
 scripts/qemu-android/run-lane.sh
 ```
 
-`run-lane.sh` starts the guest, rsyncs the worktree to the host, runs
-`tests/phone/test_qemu_android_fips_lane.py` there with the guest's adb on
-`PATH`, copies the evidence back under `FIPS_QEMU_RESULTS`
+`run-lane.sh` starts the guest, rsyncs the worktree **and the pinned APK** to the
+host, runs `tests/phone/test_qemu_android_fips_lane.py` there with the guest's
+adb on `PATH`, copies the evidence back under `FIPS_QEMU_RESULTS`
 (default `results/qemu-android`), and stops the guest. It always stops the guest,
 including on failure.
 
+The APK is copied because it lives on the machine running the script while the
+tests run on the lane host; a locally-valid path alone makes the suite error with
+`pinned demo APK missing` on a host that never had the file.
+
+### The run must be able to tell a pass from a silent skip
+
 With the rail off — no `FIPS_QEMU_LANE`, or no configured host — every test in
-the module **skips with a reason**. The module's presence cannot change how the
-existing physical-device lanes behave.
+the module **skips with a reason**. That is correct for the module, but it made
+`run-lane.sh` dangerous: a run where `FIPS_QEMU_LANE` never reached the remote
+environment reported `9 skipped in 0.30s` and **exited 0**. A green exit code for
+a run that exercised nothing is the worst result this rail can produce, because
+it looks like evidence.
+
+So `run-lane.sh` reads pytest's own summary line back through
+`lib.android_qemu_lane.summarize_run()` and fails the run when:
+
+* there is no summary line at all, or
+* nothing executed (every test skipped), or
+* anything failed or errored.
+
+```
+== verdict ==
+  passed=8 failed=0 errors=0 skipped=1
+```
+
+Only the summary line is parsed, never the body: a test named
+`test_passed_things_skipped` or a docstring echoed into output would otherwise be
+counted as a pass. `tests/unit/test_android_qemu_lane.py` pins that.
 
 ### Environment
 
@@ -99,6 +152,8 @@ existing physical-device lanes behave.
 | `FIPS_QEMU_RESULTS` | results dir (default `results/qemu-android`) |
 | `FIPS_QEMU_AVD` | AVD name (default `prta-fips-guest`) |
 | `FIPS_QEMU_ABI` | guest ABI (default `x86_64`) |
+| `FIPS_QEMU_PYTHON` | interpreter on the host that runs pytest (default `~/.prta-lane-venv/bin/python`) |
+| `FIPS_QEMU_VENV` | venv the interpreter lives in, used by `provision-host.sh` (default `~/.prta-lane-venv`) |
 | `FIPS_QEMU_DESTINATION` | where the client request is aimed; `10.0.2.2` is refused |
 | `FIPS_QEMU_APK` | pinned APK path (default the v0.17.0 demo) |
 | `FIPS_QEMU_APK_SHA256` | expected digest; a mismatch refuses installation |
@@ -167,6 +222,48 @@ QEMU_ANDROID_ABI target=x86_64 apk_carries=['arm64-v8a', 'armeabi-v7a', 'x86_64'
 
 It is deliberately offline: no `aapt`, no device, so it is asserted in the unit
 suite and works on a host with the APK but no SDK.
+
+## A real run
+
+One measured run on the fleet's KVM host (t440, `/dev/kvm`, AVD
+`prta-fips-guest`, guest `emulator-5554`, Android 14, `ro.product.cpu.abi=x86_64`),
+driven through `scripts/qemu-android/run-lane.sh`:
+
+```
+======================== 8 passed, 1 skipped in 29.73s =========================
+== verdict ==
+  passed=8 failed=0 errors=0 skipped=1
+```
+
+The one skip is `test_exit_venue_is_only_the_exit_when_one_is_named`: no
+`FIPS_QEMU_EXIT_URL` was set because standing up a local fips-exit is LAB-1's
+scope. It skips rather than passes for exactly that reason.
+
+Artifacts under `results/qemu-android/qemu-android/`:
+
+```json
+// claim.json
+{"venue": "qemu", "guest": "emulator-5554", "emulator": true, "host": "t440",
+ "observed": ["request_sent", "exit_received", "byte_count"],
+ "destination": "192.168.97.152",
+ "proves": {"forwarding": true, "physical_radio": false}}
+```
+
+```
+// exit-requests.log      (one ACCEPT line per connection the exit side saw)
+ACCEPT 1 17
+// launch.txt
+Status: ok / LaunchState: COLD
+// restart.txt
+RESTART_BEFORE=5871  RESTART_AFTER=6024  RESTART_SAME_PID=false
+// gate-presence.json
+role=tollgate-v1-gate url=http://192.168.97.1:2121/ reachable=true status=200
+may_serve_as_exit=false
+```
+
+`proves.forwarding=true` with `proves.physical_radio=false` is the whole point:
+the same run is evidence of the client end and of exit-side receipt, and is not
+evidence about a radio.
 
 ## Request-count evidence
 

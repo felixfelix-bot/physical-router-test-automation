@@ -14,10 +14,17 @@ HOST="${1:-${FIPS_QEMU_HOST:-t440}}"
 AVD="${2:-${FIPS_QEMU_AVD:-prta-fips-guest}}"
 SERIAL="${3:-${PHONE_EXIT_SERIAL:-emulator-5554}}"
 RESULTS="${4:-${FIPS_QEMU_RESULTS:-results/qemu-android}}"
-SDK="${FIPS_QEMU_SDK:-\$HOME/android-sdk}"
-BOOT_TIMEOUT="${FIPS_QEMU_BOOT_TIMEOUT:-900}"
-
 remote() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- "$@"; }
+
+# Resolve the SDK to an absolute remote path. A literal $HOME in the default
+# would be single-quoted by remote() and never expanded on the far side, which
+# fails as "No such file or directory" pointing at a path that looks correct.
+if [ -z "${FIPS_QEMU_SDK:-}" ]; then
+    SDK="$(remote 'echo $HOME')/android-sdk"
+else
+    SDK="$FIPS_QEMU_SDK"
+fi
+BOOT_TIMEOUT="${FIPS_QEMU_BOOT_TIMEOUT:-900}"
 
 echo "  starting ${AVD} on ${HOST} (headless, cold boot, no snapshot)"
 remote "mkdir -p '${RESULTS}'"

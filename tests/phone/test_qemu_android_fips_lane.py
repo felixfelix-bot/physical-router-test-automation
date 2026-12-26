@@ -46,6 +46,7 @@ from lib.android_fips_evidence import (
     ClaimError,
     claim_from_environment,
     describe_venue,
+    forwarding_observations,
 )
 from lib.android_qemu_lane import LaneDisabled, lane_enabled, plan_lane
 from lib.clients.adb import ADBDevice
@@ -177,7 +178,11 @@ def test_same_network_gate_is_present_and_is_not_the_exit(lane, results_dir):
     """
     if not lane.reachable_check_enabled:
         pytest.skip("set FIPS_QEMU_CHECK_GATE=1 to probe the same-network gate")
-    url = os.environ.get("TOLLGATE_GATE_URL", DEFAULT_GATE_URL)
+    # `or DEFAULT_GATE_URL`, not `get(name, DEFAULT)`: run-lane.sh forwards
+    # optional variables as NAME='' when they are unset locally, and get() would
+    # return the empty string, producing "the gate at  did not answer" — a
+    # network-looking failure caused by plumbing.
+    url = os.environ.get("TOLLGATE_GATE_URL") or DEFAULT_GATE_URL
     venue = probe_gate(url)
     directory = Path(results_dir) / "qemu-android"
     directory.mkdir(parents=True, exist_ok=True)
@@ -319,18 +324,27 @@ def test_forwarded_request_reaches_the_exit_side(guest, lane, claim, results_dir
         # The guest reaches the lab host through its own NAT gateway. That is
         # the only route an emulator has, and it is exactly why the destination
         # — not the route — is what carries the proof.
-        guest.shell(
+        #
+        # The probe's own exit status is captured rather than discarded: it is
+        # the only witness that the request actually left the guest. `|| true`
+        # here would make "sent" unobservable and leave the claim unable to
+        # prove forwarding even when the exit side saw the connection.
+        output = guest.shell(
             f"echo 'probe-{int(time.time())}' | "
-            f"toybox nc -w 5 {destination} {EXIT_PORT} || true",
+            f"toybox nc -w 5 {destination} {EXIT_PORT}; "
+            f"echo PROBE_RC=$?",
             timeout=60,
         )
+        sent = "PROBE_RC=0" in output
         time.sleep(2)
         seen = listener.connections
         received = listener.bytes_seen
 
-    print(f"QEMU_ANDROID_EXIT_SIDE connections={seen} bytes={received}")
-    observed = claim.observed + (("exit_received", "byte_count")
-                                 if seen and received else ("request_sent",))
+    print(f"QEMU_ANDROID_EXIT_SIDE connections={seen} bytes={received} "
+          f"probe_rc_ok={sent}")
+    observed = claim.observed + forwarding_observations(
+        sent=sent, connections=seen, bytes_seen=received,
+    )
     strengthened = claim_from_environment(
         observed=observed, destination=destination,
     )
@@ -343,8 +357,9 @@ def test_forwarded_request_reaches_the_exit_side(guest, lane, claim, results_dir
             "this venue — see the recorded counters, do not read this as a pass"
         )
     assert strengthened.proves_forwarding(), (
-        f"exit side saw {seen} connection(s), {received} bytes, but the claim "
-        "does not support a forwarding proof"
+        f"exit side saw {seen} connection(s), {received} bytes, "
+        f"probe_rc_ok={sent}, but the claim does not support a forwarding proof: "
+        f"observed={sorted(strengthened.observed)}"
     )
 
 
