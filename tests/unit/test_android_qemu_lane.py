@@ -21,6 +21,7 @@ from lib.android_qemu_lane import (
     lane_enabled,
     plan_lane,
     remote_command,
+    summarize_run,
 )
 
 
@@ -118,3 +119,92 @@ def test_plan_carries_a_restart_hook_and_a_request_count_probe(monkeypatch):
     plan = plan_lane()
     assert plan.restart_hook, "plan must name the restart-recovery hook"
     assert plan.request_count_probe, "plan must name the request-count probe"
+
+
+def test_plan_names_the_remote_interpreter_not_a_bare_python3(monkeypatch):
+    """The lane host is a KVM box, not a Python dev box.
+
+    Provisioning installs the SDK; nothing installs pytest. A plan that runs
+    ``python3 -m pytest`` on the host therefore fails with
+    ``No module named pytest`` after the guest has already booted — which is
+    what happened on the first real run. The interpreter is named explicitly so
+    it is provisioned rather than assumed.
+    """
+    monkeypatch.setenv("FIPS_QEMU_LANE", "1")
+    monkeypatch.setenv("FIPS_QEMU_HOST", "t440")
+    monkeypatch.delenv("FIPS_QEMU_PYTHON", raising=False)
+    plan = plan_lane()
+    assert plan.remote_python, "plan must name the interpreter that runs pytest"
+    assert plan.remote_python.endswith("/bin/python"), plan.remote_python
+    assert plan.remote_python != "python3"
+
+
+def test_plan_honours_an_explicit_remote_interpreter(monkeypatch):
+    monkeypatch.setenv("FIPS_QEMU_LANE", "1")
+    monkeypatch.setenv("FIPS_QEMU_HOST", "t440")
+    monkeypatch.setenv("FIPS_QEMU_PYTHON", "/opt/prta/bin/python")
+    assert plan_lane().remote_python == "/opt/prta/bin/python"
+
+
+# --- the run must be able to tell a real run from a silent skip ---------------
+
+def test_all_skipped_run_is_not_a_pass():
+    """A rail that never ran must not report success.
+
+    ``run-lane.sh`` returned 0 on its first end-to-end invocation while every
+    test in the module skipped, because FIPS_QEMU_LANE was not propagated into
+    the remote environment. A green exit code for a run that exercised nothing
+    is the worst outcome this rail can produce: it looks like evidence.
+    """
+    output = (
+        "tests/phone/test_qemu_android_fips_lane.py::test_apk_identity_and_abi "
+        "SKIPPED [ 66%]\n"
+        "tests/phone/test_qemu_android_fips_lane.py::test_install_and_launch "
+        "SKIPPED [ 77%]\n"
+        "============================== 9 skipped in 0.30s "
+        "==============================\n"
+    )
+    verdict = summarize_run(output)
+    assert verdict.skipped == 9
+    assert verdict.passed == 0
+    assert verdict.ran is False
+    assert verdict.is_pass() is False
+
+
+def test_a_run_with_passes_is_a_pass_even_with_some_skips():
+    output = (
+        "tests/phone/test_qemu_android_fips_lane.py::test_install_and_launch "
+        "PASSED [ 77%]\n"
+        "tests/phone/test_qemu_android_fips_lane.py::test_exit_venue_is_only_"
+        "the_exit_when_one_is_named SKIPPED [ 55%]\n"
+        "======================== 8 passed, 1 skipped in 12.03s "
+        "========================"
+    )
+    verdict = summarize_run(output)
+    assert verdict.passed == 8
+    assert verdict.skipped == 1
+    assert verdict.ran is True
+    assert verdict.is_pass() is True
+
+
+def test_a_failing_run_is_not_a_pass():
+    output = ("FAILED tests/phone/test_qemu_android_fips_lane.py::x - AssertionError\n"
+              "================= 1 failed, 7 passed, 1 skipped in 21.83s "
+              "================")
+    verdict = summarize_run(output)
+    assert verdict.failed == 1
+    assert verdict.is_pass() is False
+
+
+def test_summarize_run_does_not_invent_counts_from_prose():
+    """Only pytest's own summary line is trusted, not the word 'passed' in a
+    test name or a docstring echoed into output."""
+    output = (
+        "tests/phone/test_qemu_android_fips_lane.py::test_passed_things_skipped "
+        "PASSED [ 11%]\n"
+        "============================== 1 passed in 0.05s "
+        "==============================\n"
+    )
+    verdict = summarize_run(output)
+    assert verdict.passed == 1
+    assert verdict.skipped == 0

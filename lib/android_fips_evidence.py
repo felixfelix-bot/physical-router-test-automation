@@ -147,6 +147,31 @@ def describe_venue(venue: str, host: str | None = None,
     return " ".join(parts)
 
 
+def forwarding_observations(sent: bool, connections: int, bytes_seen: int,
+                            ) -> tuple[str, ...]:
+    """The observations a forwarded-request leg actually produced.
+
+    A forwarding proof needs all three of ``request_sent``, ``exit_received``
+    and ``byte_count``; recording only the exit side's view leaves a set that
+    can never satisfy :meth:`EvidenceClaim.proves_forwarding`, so a run that
+    genuinely forwarded would report as unproven.
+
+    ``sent`` is the guest's own report that the probe left (a non-zero exit from
+    the probe command). ``connections`` and ``bytes_seen`` are the listener's
+    independent count. Neither is inferred from the other: a connection the
+    listener accepted while our probe failed is not attributed to us, and a
+    send that produced no bytes is not a byte count.
+    """
+    observed: list[str] = []
+    if sent:
+        observed.append("request_sent")
+    if connections > 0:
+        observed.append("exit_received")
+    if bytes_seen > 0:
+        observed.append("byte_count")
+    return tuple(observed)
+
+
 def claim_from_environment(observed: tuple[str, ...] = (),
                            destination: str | None = None,
                            **notes) -> EvidenceClaim:
@@ -157,10 +182,11 @@ def claim_from_environment(observed: tuple[str, ...] = (),
     physical device was not declared — the conservative direction, because
     wrongly claiming a physical device is the failure that matters.
     """
-    venue = os.environ.get("FIPS_QEMU_VENUE", "qemu").strip() or "qemu"
+    venue = (os.environ.get("FIPS_QEMU_VENUE") or "qemu").strip() or "qemu"
     guest = (os.environ.get("PHONE_EXIT_SERIAL")
-             or os.environ.get("FIPS_QEMU_GUEST") or "emulator-5554").strip()
-    declared_physical = os.environ.get("FIPS_PHYSICAL_DEVICE", "").strip()
+             or os.environ.get("FIPS_QEMU_GUEST") or "emulator-5554").strip() \
+        or "emulator-5554"
+    declared_physical = (os.environ.get("FIPS_PHYSICAL_DEVICE") or "").strip()
     emulator = guest.startswith("emulator-") or declared_physical != guest
     if venue == "physical" and not declared_physical:
         emulator = True
@@ -170,6 +196,6 @@ def claim_from_environment(observed: tuple[str, ...] = (),
         emulator=emulator,
         observed=tuple(observed),
         destination=destination,
-        host=os.environ.get("FIPS_QEMU_HOST") or None,
+        host=(os.environ.get("FIPS_QEMU_HOST") or "").strip() or None,
         notes=notes,
     )

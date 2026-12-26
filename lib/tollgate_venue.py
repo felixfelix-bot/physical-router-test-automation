@@ -109,13 +109,17 @@ def venue_from_environment(env: dict) -> NetworkVenue:
     ``FIPS_QEMU_EXIT_URL`` names the exit (a local fips-exit, per LAB-1).
     ``TOLLGATE_GATE_URL`` names the v1 gate used only for the presence check.
     They are separate variables on purpose: one env var cannot mean both.
+
+    Both are read with ``or`` rather than ``dict.get(k, default)``: an exported
+    but empty value means "not set", which is what a caller forwarding optional
+    variables as ``NAME=''`` intends.
     """
-    gate_url = (env.get("TOLLGATE_GATE_URL") or DEFAULT_GATE_URL).strip()
+    gate_url = (env.get("TOLLGATE_GATE_URL") or DEFAULT_GATE_URL).strip() \
+        or DEFAULT_GATE_URL
     exit_url = (env.get("FIPS_QEMU_EXIT_URL") or "").strip()
     if exit_url:
-        from urllib.parse import urlparse
         return NetworkVenue(role=EXIT_ROLE, url=exit_url,
-                            host=urlparse(exit_url).hostname or "")
+                            host=urlparse_host(exit_url))
     return NetworkVenue(role=GATE_ROLE, url=gate_url,
                         host=urlparse_host(gate_url))
 
