@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Run the phone-exit acceptance lane against a QEMU/Android guest on a remote
+# KVM host, and leave the evidence in the results directory.
+#
+# This is the entry point the docs tell you to use. It is opt-in (FIPS_QEMU_LANE),
+# hermetic (the AVD lives under the results directory), and non-destructive (the
+# router is not touched unless you ask for it twice).
+#
+# Usage:
+#   FIPS_QEMU_LANE=1 FIPS_QEMU_HOST=t440 scripts/qemu-android/run-lane.sh
+#
+# Environment:
+#   FIPS_QEMU_LANE=1            required; the rail is inert without it
+#   FIPS_QEMU_HOST              the KVM host (ssh alias or hostname)
+#   FIPS_QEMU_SDK               SDK root on that host (default ~/android-sdk)
+#   FIPS_QEMU_RESULTS           results dir (default results/qemu-android)
+#   FIPS_QEMU_APK               APK path on the *local* host; rsynced to the guest
+#   FIPS_QEMU_APK_SHA256        expected digest; a mismatch refuses to install
+#   FIPS_QEMU_DESTINATION       where the client request is aimed (must not be
+#                               10.0.2.2 — the rail rejects the NAT alias)
+#   FIPS_QEMU_MUTATE_ROUTER=1   opt in to a mutating scenario
+#   FIPS_QEMU_DEPLOY=1          opt in to deploying to the router
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$REPO_ROOT"
+
+if [ "${FIPS_QEMU_LANE:-}" != "1" ]; then
+    echo "run-lane: the QEMU/Android rail is opt-in; set FIPS_QEMU_LANE=1" >&2
+    exit 2
+fi
+
+HOST="${FIPS_QEMU_HOST:?FIPS_QEMU_HOST must name a KVM-capable host}"
+SDK="${FIPS_QEMU_SDK:-$HOME/android-sdk}"
+RESULTS="${FIPS_QEMU_RESULTS:-results/qemu-android}"
+AVD="${FIPS_QEMU_AVD:-prta-fips-guest}"
+SERIAL="${PHONE_EXIT_SERIAL:-emulator-5554}"
+DESTINATION="${FIPS_QEMU_DESTINATION:-}"
+
+mkdir -p "$RESULTS"
+
+echo "== venue =="
+echo "  host:        ${HOST}"
+echo "  guest:       ${SERIAL} (QEMU/Android VM)"
+echo "  sdk:         ${SDK}"
+echo "  results:     ${RESULTS}"
+echo "  destination: ${DESTINATION:-<unset>}"
+echo "  NOTE: this is an emulator venue. It can prove client behavior and"
+echo "        exit-side receipt. It CANNOT prove physical radio behavior."
+if [ "$DESTINATION" = "10.0.2.2" ]; then
+    echo "run-lane: 10.0.2.2 is the emulator's own NAT alias, not the exit." >&2
+    echo "          A reply from it proves the guest reached itself. Refusing." >&2
+    exit 2
+fi
+
+echo "== guest state =="
+if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- \
+        "test -f \$HOME/.android/avd/${AVD}.ini"; then
+    echo "  AVD ${AVD} absent on ${HOST}; provisioning first"
+    FIPS_QEMU_SDK="$SDK" FIPS_QEMU_AVD="$AVD" \
+        scripts/qemu-android/provision-host.sh "$HOST"
+fi
+
+echo "== start guest =="
+scripts/qemu-android/start-guest.sh "$HOST" "$AVD" "$SERIAL" "$RESULTS"
+
+echo "== pytest: phone-exit acceptance =="
+# The lane runs on the remote host, where adb and the guest are. The tests are
+# rsynced with the worktree so the remote run is the exact local tree.
+REMOTE_TREE="\$(mktemp -d)/prta"
+ssh -o BatchMode=yes "$HOST" -- "mkdir -p '$REMOTE_TREE'"
+rsync -a --delete --exclude '.git' --exclude 'results' --exclude '.venv' \
+      ./ "$HOST:$REMOTE_TREE/"
+
+set +e
+ssh -o BatchMode=yes "$HOST" -- "cd '$REMOTE_TREE' && \
+    PATH='${SDK}/platform-tools:'\$PATH \
+    ANDROID_SDK_ROOT='${SDK}' ANDROID_AVD_HOME='\$HOME/.android/avd' \
+    PHONE_EXIT_SERIAL='${SERIAL}' \
+    FIPS_QEMU_VENUE=qemu FIPS_QEMU_HOST='${HOST}' \
+    FIPS_QEMU_DESTINATION='${DESTINATION}' \
+    FIPS_QEMU_CHECK_GATE='${FIPS_QEMU_CHECK_GATE:-}' \
+    TOLLGATE_GATE_URL='${TOLLGATE_GATE_URL:-}' \
+    FIPS_QEMU_EXIT_URL='${FIPS_QEMU_EXIT_URL:-}' \
+    ${FIPS_QEMU_APK:+PHONE_EXIT_APK='${FIPS_QEMU_APK}'} \
+    ${FIPS_QEMU_APK_SHA256:+PHONE_EXIT_APK_SHA256='${FIPS_QEMU_APK_SHA256}'} \
+    python3 -m pytest tests/phone/test_qemu_android_fips_lane.py -v \
+      -p no:cacheprovider --results='${RESULTS}'"
+RC=$?
+set -e
+
+echo "== collect evidence =="
+rsync -a "$HOST:$REMOTE_TREE/${RESULTS}/" "$RESULTS/" 2>/dev/null || true
+ssh -o BatchMode=yes "$HOST" -- "rm -rf '$(dirname "$REMOTE_TREE")'" 2>/dev/null || true
+
+echo "== stop guest =="
+scripts/qemu-android/stop-guest.sh "$HOST" "$SERIAL" || true
+
+echo "run-lane: pytest exit ${RC}; evidence under ${RESULTS}"
+exit "$RC"

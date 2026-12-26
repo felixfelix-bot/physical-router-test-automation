@@ -1,0 +1,237 @@
+# QEMU/Android FIPS acceptance lane
+
+An **opt-in, hermetic** rail that runs the phone-exit acceptance lane against a
+QEMU/Android VM on a KVM host, instead of against a physical phone. It builds on
+the pinned-APK lane in [`phone-exit-apk-lane.md`](phone-exit-apk-lane.md) rather
+than replacing it: same artifact pin, same package, same ADB device driver.
+
+The rail exists because the physical-phone lane needs a phone plugged into the
+machine running the suite. On a host that is only a KVM box there is no phone,
+and the useful thing that host *can* do is run the guest.
+
+## What this lane proves, and what it does not
+
+This distinction is enforced in code, not in prose. Every run builds an
+`EvidenceClaim` (`lib/android_fips_evidence.py`) from what it actually observed,
+and `assert_may_prove()` raises when the observations do not support the claim.
+`tests/unit/test_android_fips_evidence.py` pins that behaviour.
+
+| Claim | Emulator venue | Physical venue |
+|---|---|---|
+| the app installs, launches, and shows no `AndroidRuntime` fatal | yes | yes |
+| the APK carries a loadable native library for the guest's ABI | yes | yes |
+| a client request reached an independently listening endpoint | yes | yes |
+| **physical radio / hotspot / Doze behaviour** | **never** | only with a real device |
+| forwarding on a physical phone | **never** | needs a physical run |
+
+Two rules fall out of that table and are the reason the module is shaped this
+way:
+
+- **`10.0.2.2` is never a forwarding proof.** It is the Android emulator's alias
+  for the host side of its *own* user-mode NAT. A reply from it means the guest
+  reached itself. The rail refuses the address in `run-lane.sh` and in the
+  test, and `FORBIDDEN_FORWARDING_PROOFS` lists it with `127.0.0.1` and friends.
+- **A sent request is not a received one.** Forwarding needs `request_sent`,
+  `exit_received` *and* `byte_count` — the last two from a listener the test
+  owns, so the app's own log is never the only witness.
+
+## The host
+
+The lane needs a host with **writable `/dev/kvm`**. This matters more than it
+looks: an x86_64 Android guest without KVM runs on TCG, where the boot takes
+tens of minutes or does not finish. `plan_lane()` therefore refuses to run
+without an explicit `FIPS_QEMU_HOST`, and `provision-host.sh` exits 3 if the
+host has no KVM rather than producing a slow non-result.
+
+A host is suitable when all of these hold:
+
+```sh
+ssh <host> 'test -w /dev/kvm && echo kvm-ok'
+ssh <host> 'grep -oE "vmx|svm" /proc/cpuinfo | sort -u'   # vmx or svm
+ssh <host> 'df -h /'                                       # ~8 GB for the SDK + AVD
+```
+
+The SDK is normally **rsynced in** from a host that already has one, because the
+lab host is not guaranteed a route to `dl.google.com`:
+
+```sh
+rsync -a android-sdk/{emulator,system-images,platforms,build-tools,cmdline-tools,licenses} \
+      <host>:android-sdk/
+```
+
+Then:
+
+```sh
+scripts/qemu-android/provision-host.sh <host>
+```
+
+which is idempotent: it verifies KVM, reports any missing SDK component (and
+only calls `sdkmanager` when the host can reach the repository), and creates the
+AVD.
+
+## Running the lane
+
+```sh
+FIPS_QEMU_LANE=1 \
+FIPS_QEMU_HOST=<kvm-host> \
+FIPS_QEMU_DESTINATION=<a-real-hostname> \
+FIPS_QEMU_APK_SHA256=61b4ea3a0097ac2d740d99f8b451b829e2aa6815d3f3a06c262088f50ddd7aa0 \
+scripts/qemu-android/run-lane.sh
+```
+
+`run-lane.sh` starts the guest, rsyncs the worktree to the host, runs
+`tests/phone/test_qemu_android_fips_lane.py` there with the guest's adb on
+`PATH`, copies the evidence back under `FIPS_QEMU_RESULTS`
+(default `results/qemu-android`), and stops the guest. It always stops the guest,
+including on failure.
+
+With the rail off — no `FIPS_QEMU_LANE`, or no configured host — every test in
+the module **skips with a reason**. The module's presence cannot change how the
+existing physical-device lanes behave.
+
+### Environment
+
+| Variable | Meaning |
+|---|---|
+| `FIPS_QEMU_LANE=1` | required; the rail is inert without it |
+| `FIPS_QEMU_HOST` | the KVM host (ssh alias or hostname) |
+| `FIPS_QEMU_SDK` | SDK root on that host (default `~/android-sdk`) |
+| `FIPS_QEMU_RESULTS` | results dir (default `results/qemu-android`) |
+| `FIPS_QEMU_AVD` | AVD name (default `prta-fips-guest`) |
+| `FIPS_QEMU_ABI` | guest ABI (default `x86_64`) |
+| `FIPS_QEMU_DESTINATION` | where the client request is aimed; `10.0.2.2` is refused |
+| `FIPS_QEMU_APK` | pinned APK path (default the v0.17.0 demo) |
+| `FIPS_QEMU_APK_SHA256` | expected digest; a mismatch refuses installation |
+| `FIPS_QEMU_MUTATE_ROUTER=1` | opt in to a scenario that mutates a router |
+| `FIPS_QEMU_DEPLOY=1` | opt in to deploying to the router |
+| `FIPS_QEMU_CHECK_GATE=1` | run the read-only same-network v1 gate presence check |
+| `TOLLGATE_GATE_URL` | the v1 gate to probe (default `http://192.168.97.1:2121/`) |
+| `FIPS_QEMU_EXIT_URL` | a local fips-exit, when one exists (LAB-1's scope) |
+| `FIPS_QEMU_BOOT_TIMEOUT` | seconds to wait for boot (default 900) |
+| `FIPS_QEMU_ALLOW_NO_KVM=1` | allow an unaccelerated guest — expect a very slow boot |
+
+## The same-network v1 TollGate is not the exit
+
+Recon on 2026-12-26 found a live **v1 TollGate gate** at `192.168.97.1`
+(mDNS `tollgate.lan`) on the fleet network, reachable at
+`http://192.168.97.1:2121/` with HTTP 200 from both x280 and t440 — so a QEMU
+guest on t440 shares a network with a real TollGate. The same recon found **no
+fips-exit anywhere on that network**: nothing serves `:5170`, no `fips-exitd` /
+`payd` process is running locally, and no `fips-exit` binary is on `PATH`.
+
+Those are two different services and the rail keeps them apart in code
+(`lib/tollgate_venue.py`), because conflating them would produce the most
+misleading result this lane could produce — a green "exit works" run that only
+ever touched a captive-portal gate:
+
+| | v1 TollGate gate | fips-exit |
+|---|---|---|
+| admits by | MAC / captive-portal | npub (FIPS identity) |
+| gates | HTTP | packet forwarding |
+| may serve as the lane's exit | **no** | yes |
+
+`NetworkVenue.assert_role("fips-exit")` raises on a gate with that reasoning in
+the message, and `tests/unit/test_tollgate_venue.py` pins it (mutation-checked:
+disabling the guard fails the test).
+
+What the gate *is* used for is a read-only presence/regression check:
+
+```sh
+FIPS_QEMU_CHECK_GATE=1 TOLLGATE_GATE_URL=http://192.168.97.1:2121/ \
+FIPS_QEMU_LANE=1 FIPS_QEMU_HOST=<kvm-host> scripts/qemu-android/run-lane.sh
+```
+
+It GETs, records `reachable`/`status` into `gate-presence.json`, and asserts the
+gate still cannot be the exit. It never posts, pays, or touches the gate's
+config — recon confirmed SSH is root-only, so the fleet treats it as a black box.
+Reachability is host-dependent; the check is opt-in so a run elsewhere does not
+fail for the wrong reason.
+
+Standing up a local fips-exit is **LAB-1's scope**, not this rail's. When one
+exists, point the lane at it with `FIPS_QEMU_EXIT_URL`; the test refuses a value
+that points back at the v1 gate.
+
+## The ABI gate
+
+The artifact pin proves *which* APK it is, not that it can run on the guest in
+front of it. An x86_64 emulator needs `lib/x86_64/libfips_android.so`; a
+physical arm64 phone needs `lib/arm64-v8a/`. Side-loading the wrong one succeeds
+and then fails at `dlopen`, which reads like an app defect.
+
+So `lib/android_apk_gate.py` reads the zip directory *before* installing, and
+refuses on a mismatch with both sides named:
+
+```
+QEMU_ANDROID_ABI target=x86_64 apk_carries=['arm64-v8a', 'armeabi-v7a', 'x86_64']
+```
+
+It is deliberately offline: no `aapt`, no device, so it is asserted in the unit
+suite and works on a host with the APK but no SDK.
+
+## Request-count evidence
+
+`scripts/qemu-android/exit-request-count.sh start|stop` brackets a window and
+reports what the exit side accepted:
+
+```
+EXIT_REQUESTS=1
+EXIT_BYTES=24
+EXIT_PROBE_WINDOW_MS=2014
+```
+
+It is a counter, not a tracer: it does not read payloads and does not attribute a
+request to a buyer — attribution is the exit's job. Its purpose is narrow and
+worth stating: it makes "the app said it worked" insufficient on its own.
+
+## Restart-recovery hook
+
+`scripts/qemu-android/restart-guest.sh` force-stops the client, waits for the
+process to actually go, relaunches it, and reports what came back:
+
+```
+RESTART_BEFORE=4821
+RESTART_AFTER=5203
+RESTART_SAME_PID=false
+RESTART_ELAPSED_MS=2314
+```
+
+The rail asserts it produced a parseable observation and that the process was
+not the same live PID. Whether the recovered state is *correct* is the E2E
+card's judgement, not this rail's.
+
+It restarts the **guest**, never a router. Client-side recovery is what this
+venue can honestly exercise.
+
+## No destructive router mutation by default
+
+`plan_lane()` reports `mutates_router=False` and `deploy=False` unless
+`FIPS_QEMU_MUTATE_ROUTER=1` (and `FIPS_QEMU_DEPLOY=1` for a deploy). The
+default run touches no router at all — the QEMU venue proves the client end.
+
+## Artifacts
+
+Under `FIPS_QEMU_RESULTS`:
+
+| File | Contents |
+|---|---|
+| `emulator.log` | the guest's boot log |
+| `launch.txt`, `launch-logcat.txt` | install/launch result and the runtime fatal scan |
+| `exit-requests.log` | one `ACCEPT` line per connection the exit side saw |
+| `claim.json` | the `EvidenceClaim` the run produced, including what it does not prove |
+| `restart.txt` | the restart hook's raw output |
+
+Greppable stdout markers: `QEMU_ANDROID_ARTIFACT`, `QEMU_ANDROID_ABI`,
+`QEMU_ANDROID_VENUE`, `QEMU_ANDROID_EXIT_SIDE`, `QEMU_ANDROID_RESTART`.
+
+## Carried forward: the uiautomator reliability blocker
+
+The pinned-APK lane this builds on measured a real reliability limit on the
+emulator: `uiautomator` intermittently returns `Killed`, which fails the
+settings-driven tests' setup (`3 passed, 3 errors` on its final repeat; see
+`phone-exit-apk-lane.md`). That is **not** fixed here and is not papered over.
+
+The consequence for this rail is a scoping decision: it asserts the parts that
+do not depend on `uiautomator` — artifact identity, the ABI gate, install and
+launch, exit-side receipt, restart — and it does not re-run the UI-driving
+settings assertions that the pinned lane already showed to be unreliable on this
+guest. Re-discovering that blocker here would add a flaky test, not coverage.
