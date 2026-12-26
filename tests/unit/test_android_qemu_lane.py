@@ -50,8 +50,10 @@ def test_plan_names_the_kvm_host_and_the_sdk_it_needs(monkeypatch):
     plan = plan_lane()
     assert plan.host == "t440"
     assert plan.sdk == "/home/c08r4d0r/android-sdk"
-    # The AVD is created per run under the results dir: no shared guest state.
-    assert plan.avd.startswith(plan.results.rstrip("/"))
+    # The AVD is named, not a path under the results tree: the guest that
+    # boots is $ANDROID_AVD_HOME/<name>, and per-run cleanliness comes from
+    # `-wipe-data` in start-guest.sh rather than a never-created directory.
+    assert plan.avd == "prta-fips-guest"
     assert plan.abi == "x86_64"
     assert plan.system_image == "system-images;android-34;google_apis;x86_64"
 

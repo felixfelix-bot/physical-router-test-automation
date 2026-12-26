@@ -81,7 +81,12 @@ def probe_gate(url: str = DEFAULT_GATE_URL, timeout: float = 8.0,
     the fleet reaches this gate as a black box, and recon confirmed SSH is
     root-only. A non-200 is recorded, not raised — presence is the question, and
     "reachable but unhealthy" is a useful answer.
+
+    ``urllib`` RAISES ``HTTPError`` for a non-2xx answer, so the status has to
+    be read off the exception: a broad ``except`` alone recorded ``status=None``
+    and made a 503 indistinguishable from a dead network.
     """
+    import urllib.error
     from urllib.parse import urlparse
 
     host = urlparse(url).hostname or ""
@@ -95,6 +100,9 @@ def probe_gate(url: str = DEFAULT_GATE_URL, timeout: float = 8.0,
             with urllib.request.urlopen(url, timeout=timeout) as response:
                 status = response.status
         reachable = status is not None and 200 <= status < 400
+    except urllib.error.HTTPError as exc:  # answered, but not 2xx
+        status = exc.code
+        reachable = False
     except Exception:  # noqa: BLE001 — unreachable is a result, not a crash
         reachable = False
     return NetworkVenue(

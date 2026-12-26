@@ -257,6 +257,12 @@ class ExitListener:
     This is the independent witness: the app's own log cannot be the only
     evidence that a request arrived somewhere. It writes one ``ACCEPT`` line per
     connection so ``scripts/qemu-android/exit-request-count.sh`` can count them.
+
+    It records the peer address too. Without that, "the exit side saw a
+    connection" is satisfied by any host on the lab network during the window —
+    correlation by timing, not attribution. The address is what lets a reader
+    see the connection came from the guest's NAT egress and not from something
+    else on the LAN.
     """
 
     def __init__(self, port: int, log_path: Path):
@@ -264,6 +270,7 @@ class ExitListener:
         self.log_path = log_path
         self.connections = 0
         self.bytes_seen = 0
+        self.peers: list[str] = []
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("0.0.0.0", port))
@@ -275,7 +282,7 @@ class ExitListener:
     def _serve(self):
         while not self._stop.is_set():
             try:
-                conn, _ = self._sock.accept()
+                conn, peer = self._sock.accept()
             except (socket.timeout, OSError):
                 continue
             with conn:
@@ -286,8 +293,13 @@ class ExitListener:
                     payload = b""
                 self.connections += 1
                 self.bytes_seen += len(payload)
+                self.peers.append(peer[0])
                 with self.log_path.open("a") as handle:
-                    handle.write(f"ACCEPT {self.connections} {len(payload)}\n")
+                    # field 2 and 3 are the counts exit-request-count.sh sums;
+                    # the peer is appended so attribution is recorded, not lost
+                    handle.write(
+                        f"ACCEPT {self.connections} {len(payload)} peer={peer[0]}\n"
+                    )
                 try:
                     conn.sendall(payload or b"ok")
                 except OSError:
@@ -320,6 +332,19 @@ def test_forwarded_request_reaches_the_exit_side(guest, lane, claim, results_dir
     log_path = directory / "exit-requests.log"
     log_path.write_text("")
 
+    # The request-count probe brackets the window: `start` opens it (and
+    # truncates the log), the request is driven, `stop` counts what the exit
+    # accepted. Driving it around the request is the only way its counters
+    # describe this request and not a previous run's traffic.
+    probe = Path(lane.request_count_probe)
+    probe_env = dict(os.environ, FIPS_QEMU_EXIT_LOG=str(log_path),
+                     FIPS_QEMU_EXIT_STATE=str(directory / "exit-request-count"))
+    probe_start = probe_stop = None
+    if probe.is_file():
+        probe_start = subprocess.run(["bash", str(probe), "start"],
+                                     env=probe_env, capture_output=True,
+                                     text=True, timeout=30)
+
     with ExitListener(EXIT_PORT, log_path) as listener:
         # The guest reaches the lab host through its own NAT gateway. That is
         # the only route an emulator has, and it is exactly why the destination
@@ -339,9 +364,23 @@ def test_forwarded_request_reaches_the_exit_side(guest, lane, claim, results_dir
         time.sleep(2)
         seen = listener.connections
         received = listener.bytes_seen
+        peers = list(listener.peers)
+
+    if probe.is_file():
+        probe_stop = subprocess.run(["bash", str(probe), "stop"],
+                                    env=probe_env, capture_output=True,
+                                    text=True, timeout=30)
+        (directory / "request-count.txt").write_text(
+            (probe_start.stdout if probe_start else "")
+            + (probe_stop.stdout if probe_stop else "")
+            + (probe_stop.stderr if probe_stop else "")
+        )
+        if probe_stop.returncode == 0:
+            print("QEMU_ANDROID_REQUEST_COUNT "
+                  + probe_stop.stdout.replace("\n", " "))
 
     print(f"QEMU_ANDROID_EXIT_SIDE connections={seen} bytes={received} "
-          f"probe_rc_ok={sent}")
+          f"probe_rc_ok={sent} peers={peers}")
     observed = claim.observed + forwarding_observations(
         sent=sent, connections=seen, bytes_seen=received,
     )

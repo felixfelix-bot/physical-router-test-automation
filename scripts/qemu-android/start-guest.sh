@@ -33,10 +33,21 @@ remote "mkdir -p '${RESULTS}'"
 remote "PATH='${SDK}/platform-tools:'\$PATH adb -s '${SERIAL}' emu kill >/dev/null 2>&1 || true"
 
 # setsid + nohup: the emulator must outlive this ssh session. -no-window because
-# there is no display; -no-snapshot so every run boots the same way.
+# there is no display; -no-snapshot so every run boots the same way; -wipe-data
+# because -no-snapshot alone still carries the previous run's userdata image —
+# the installed app and any granted VPN consent — into this one. Hermetic means
+# the guest this run boots is not the guest the last run left behind.
+#
+# The port comes from the serial (`emulator-5556` -> 5556). Hardcoding 5554
+# booted the wrong guest when the caller asked for another serial, and the
+# boot-wait then polled a serial that was never coming up until the 900s timeout.
+PORT="${SERIAL#emulator-}"
+case "$PORT" in
+    ''|*[!0-9]*) echo "start-guest: SERIAL must be emulator-<port>: ${SERIAL}" >&2; exit 2 ;;
+esac
 remote "setsid nohup '${SDK}/emulator/emulator' -avd '${AVD}' \
-    -no-window -no-audio -no-boot-anim -no-snapshot \
-    -gpu swiftshader_indirect -port 5554 \
+    -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
+    -gpu swiftshader_indirect -port ${PORT} \
     > '${RESULTS}/emulator.log' 2>&1 < /dev/null & echo started"
 
 echo "  waiting for the guest to finish booting (timeout ${BOOT_TIMEOUT}s)"

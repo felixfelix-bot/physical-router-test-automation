@@ -6,9 +6,11 @@ module describes how the same acceptance lane is reached on such a host:
 
   * **opt-in** — nothing happens unless ``FIPS_QEMU_LANE`` is set, so adding
     this module cannot change how the existing lanes behave;
-  * **hermetic** — the guest is a per-run AVD created under the results
-    directory, driven through a host-local SDK, so a run cannot inherit another
-    run's guest state and two runs cannot collide;
+  * **hermetic** — the guest is booted with ``-no-snapshot -wipe-data``, so a
+    run cannot inherit another run's installed app or granted consent. The AVD
+    itself is a persistent one named ``$ANDROID_AVD_HOME/<name>`` (see
+    ``scripts/qemu-android/start-guest.sh``); per-run cleanliness comes from
+    wiping its userdata on every boot;
   * **non-destructive** — the router is not touched by default. The QEMU lane
     proves the *client* end (install, launch, request, exit-side receipt). Any
     scenario that mutates a router needs ``FIPS_QEMU_MUTATE_ROUTER=1`` and, for
@@ -82,13 +84,17 @@ class LanePlan:
 
 
 def plan_lane(env: dict | None = None) -> LanePlan:
-    """Resolve the rail's target host, SDK and per-run AVD from the environment.
+    """Resolve the rail's target host, SDK and AVD name from the environment.
 
-    Raises :class:`LaneDisabled` when the rail is off, when no host is named, or
-    when the named host is not declared as KVM-capable. The last one matters:
-    the host this repo is usually run from has no ``/dev/kvm``, and silently
-    aiming an Android x86_64 emulator at it produces a boot that takes tens of
-    minutes or never completes — a result that is worse than no result.
+    Raises :class:`LaneDisabled` when the rail is off or when no host is
+    named. It does NOT probe ``/dev/kvm``: the lane host is remote, and there
+    is no cheap way to read its capability from here — so "KVM-capable" is an
+    operator assertion that the host must satisfy, not a check this function
+    performs. ``FIPS_QEMU_ALLOW_NO_KVM=1`` is the explicit opt-out that says
+    "I know there is no KVM and accept an unaccelerated emulator"; without it a
+    nameless host is refused, because the host this repo usually runs from has
+    no ``/dev/kvm`` and an Android x86_64 guest there boots for tens of minutes
+    or never — a result worse than no result.
     """
     source: dict = dict(os.environ) if env is None else env
     if not _truthy(source.get("FIPS_QEMU_LANE")):
@@ -116,9 +122,13 @@ def plan_lane(env: dict | None = None) -> LanePlan:
     return LanePlan(
         host=host,
         sdk=sdk,
-        # Per-run guest state: the AVD lives under the results tree, so a run
-        # never reuses another run's installed app or granted consent.
-        avd=str(results / f"{avd_name}.avd"),
+        # The AVD name, not a path. The guest that actually boots is the one
+        # under $ANDROID_AVD_HOME (see start-guest.sh); an earlier revision
+        # reported `results/<name>.avd` here while start-guest.sh booted
+        # $HOME/.android/avd/<name> — a plan field describing a guest nobody
+        # started. Per-run cleanliness comes from -wipe-data on every boot, not
+        # from a directory that is never created.
+        avd=avd_name,
         results=str(results),
         abi=abi,
         system_image=system_image,

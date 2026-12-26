@@ -33,7 +33,30 @@ way:
   test, and `FORBIDDEN_FORWARDING_PROOFS` lists it with `127.0.0.1` and friends.
 - **A sent request is not a received one.** Forwarding needs `request_sent`,
   `exit_received` *and* `byte_count` — the last two from a listener the test
-  owns, so the app's own log is never the only witness.
+  owns, so the app's own log is never the only witness. The listener records the
+  peer address on every `ACCEPT` line too, so a connection on the lab network
+  is attributable to the guest's egress rather than merely timed near it.
+- **A radio claim needs a client-side observation.** `proves_physical_radio()`
+  requires `request_sent` or `radio_link_up` (not an exit-side `byte_count`
+  alone), plus a physical venue and a non-emulator guest.
+
+### Hermetic
+
+The guest boots with `-no-snapshot` **and** `-wipe-data`, so the installed app
+and any granted VPN consent from a previous run cannot survive into this one. A
+shared AVD with `-no-snapshot` alone still carries the previous run's userdata
+image (see `tests/unit/test_qemu_lane_scripts.py`). The AVD is a *persistent*
+AVD by name (`$ANDROID_AVD_HOME/<name>`); hermeticity comes from wiping its
+userdata on every boot, not from a per-run directory.
+
+### Cleanup deletes only the run tree
+
+`run-lane.sh` stages the worktree at `$HOME/prta-lane-run` on the lane host and
+deletes **that directory only** when it is done (after a fatal-on-failure
+evidence rsync). It must never delete its parent — `$(dirname "$REMOTE_TREE")`
+is `$HOME`, which took `~/.ssh/authorized_keys`, `~/android-sdk` and
+`~/.prta-lane-venv` with it on the first real run. `tests/unit/test_qemu_lane_scripts.py`
+pins that the only path removed is `$REMOTE_TREE` itself.
 
 ## The host
 
@@ -162,6 +185,7 @@ counted as a pass. `tests/unit/test_android_qemu_lane.py` pins that.
 | `FIPS_QEMU_CHECK_GATE=1` | run the read-only same-network v1 gate presence check |
 | `TOLLGATE_GATE_URL` | the v1 gate to probe (default `http://192.168.97.1:2121/`) |
 | `FIPS_QEMU_EXIT_URL` | a local fips-exit, when one exists (LAB-1's scope) |
+| `FIPS_QEMU_EXIT_PORT` | exit-side listener port the probe aims at (default `19284`); forwarded to the remote env |
 | `FIPS_QEMU_BOOT_TIMEOUT` | seconds to wait for boot (default 900) |
 | `FIPS_QEMU_ALLOW_NO_KVM=1` | allow an unaccelerated guest — expect a very slow boot |
 
@@ -269,19 +293,29 @@ evidence about a radio.
 ## Request-count evidence
 
 `scripts/qemu-android/exit-request-count.sh start|stop` brackets a window and
-reports what the exit side accepted:
+reports what the exit side accepted. The lane drives it around the probe (start
+before the request, stop after) and writes `request-count.txt` beside the claim:
 
 ```
+EXIT_PROBE_WINDOW_START=<ms>
+EXIT_PROBE_PORT=19284
 EXIT_REQUESTS=1
 EXIT_BYTES=17
 EXIT_PROBE_WINDOW_MS=<window, ms>
 ```
 
 `EXIT_REQUESTS`/`EXIT_BYTES` are what the script derives from the same
-`exit-requests.log` line the test writes (`ACCEPT 1 17` → one request, 17 bytes).
-The window figure is wall-clock and is **not** part of the preserved artifacts,
+`exit-requests.log` line the test writes (`ACCEPT 1 17 peer=<addr>` → one
+request, 17 bytes; the peer is field 4 and is not summed). The window figure is
+wall-clock and is **not** part of the preserved artifacts from the measured run,
 so it is shown as a field, not a number: quoting one here would be inventing a
 measurement.
+
+`start` truncates the log, which is why the lane calls it *before* the probe is
+driven (calling it afterwards would erase the accepts it is meant to count).
+`grep -c` prints `0` and exits 1 on no match, so the counter uses
+`|| true` + a `${requests:-0}` default rather than `|| echo 0` (which produced a
+two-line `0\n0`).
 
 It is a counter, not a tracer: it does not read payloads and does not attribute a
 request to a buyer — attribution is the exit's job. Its purpose is narrow and
@@ -321,20 +355,23 @@ not in the diff — the file list is what the run actually left on disk):
 | File | Contents |
 |---|---|
 | `launch.txt`, `launch-logcat.txt` | install/launch result and the runtime fatal scan |
-| `exit-requests.log` | one `ACCEPT` line per connection the exit side saw |
+| `exit-requests.log` | one `ACCEPT <n> <bytes> peer=<addr>` line per connection the exit side saw |
 | `claim.json` | the `EvidenceClaim` the run produced, including what it does not prove |
 | `gate-presence.json` | the same-network v1 gate probe (only with `FIPS_QEMU_CHECK_GATE=1`) |
+| `request-count.txt` | the bracketed window from `exit-request-count.sh` (added after the measured run) |
 | `restart.txt` | the restart hook's raw output |
+| `emulator.log` | the emulator's own stdout, now written under the collected run tree |
 
-`start-guest.sh` also writes the emulator's own stdout to
-`<remote results>/emulator.log` on the lane host. That file is **not** collected
-back into `FIPS_QEMU_RESULTS` — the measured run's results tree has no
-`emulator.log`, so it is listed here as a host-side artifact, not a local one.
-Collecting it is a named follow-up; claiming it as a local artifact would be
-wrong, which is why it is called out rather than quietly dropped.
+`emulator.log` is written by `start-guest.sh` into the **remote run tree**
+(`$REMOTE_TREE/<results>/emulator.log`), because `run-lane.sh` now passes an
+absolute remote results path. Before that fix the relative `RESULTS` resolved
+against the ssh login directory (`$HOME/results/...`) and the evidence rsync —
+which pulls from `$REMOTE_TREE` — never collected it. The measured run above
+predates the fix, so its results tree still has no `emulator.log`.
 
 Greppable stdout markers: `QEMU_ANDROID_ARTIFACT`, `QEMU_ANDROID_ABI`,
-`QEMU_ANDROID_VENUE`, `QEMU_ANDROID_EXIT_SIDE`, `QEMU_ANDROID_RESTART`.
+`QEMU_ANDROID_VENUE`, `QEMU_ANDROID_EXIT_SIDE`, `QEMU_ANDROID_RESTART`,
+`QEMU_ANDROID_REQUEST_COUNT`.
 
 ## Carried forward: the uiautomator reliability blocker
 

@@ -56,18 +56,6 @@ if [ "$DESTINATION" = "10.0.2.2" ]; then
     exit 2
 fi
 
-echo "== guest state =="
-if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- \
-        "test -f \$HOME/.android/avd/${AVD}.ini"; then
-    echo "  AVD ${AVD} absent on ${HOST}; provisioning first"
-    FIPS_QEMU_SDK="$SDK" FIPS_QEMU_AVD="$AVD" \
-        scripts/qemu-android/provision-host.sh "$HOST"
-fi
-
-echo "== start guest =="
-scripts/qemu-android/start-guest.sh "$HOST" "$AVD" "$SERIAL" "$RESULTS"
-
-echo "== pytest: phone-exit acceptance =="
 # The lane runs on the remote host, where adb and the guest are. The tests are
 # rsynced with the worktree so the remote run is the exact local tree.
 #
@@ -76,16 +64,37 @@ echo "== pytest: phone-exit acceptance =="
 # assignment reaches Python unexpanded, which produced
 # "pinned demo APK missing: $HOME/prta-lane-run/..." and an rsync into a
 # directory literally named "$HOME".
-REMOTE_HOME="$(ssh -o BatchMode=yes "$HOST" -- 'echo $HOME')"
+REMOTE_HOME="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- 'echo $HOME')"
 if [ -z "$REMOTE_HOME" ]; then
     echo "run-lane: could not determine \$HOME on ${HOST}" >&2
     exit 4
 fi
 REMOTE_TREE="${REMOTE_HOME}/prta-lane-run"
-ssh -o BatchMode=yes "$HOST" -- "mkdir -p '$REMOTE_TREE'"
+# Every artifact — including the emulator's boot log — must land INSIDE the
+# run tree, because that is the only remote path the evidence rsync collects
+# and the cleanup removes. A relative RESULTS resolved against the ssh login
+# dir ($HOME/results/...) and the boot log was silently never collected.
+REMOTE_RESULTS="${REMOTE_TREE}/${RESULTS}"
+
+echo "== guest state =="
+if ! ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- \
+        "test -f \$HOME/.android/avd/${AVD}.ini"; then
+    echo "  AVD ${AVD} absent on ${HOST}; provisioning first"
+    FIPS_QEMU_SDK="$SDK" FIPS_QEMU_AVD="$AVD" \
+        scripts/qemu-android/provision-host.sh "$HOST"
+fi
+
+echo "== stage the run tree =="
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- "mkdir -p '$REMOTE_TREE'"
 rsync -a --exclude '.git' --exclude 'results' --exclude '.venv' \
       --exclude '__pycache__' \
       ./ "$HOST:$REMOTE_TREE/"
+# The tree exists before the guest boots: the boot log is written under it.
+
+echo "== start guest =="
+scripts/qemu-android/start-guest.sh "$HOST" "$AVD" "$SERIAL" "$REMOTE_RESULTS"
+
+echo "== pytest: phone-exit acceptance =="
 
 # The APK lives on the host running this script; the tests run on the lane
 # host. A path only valid locally makes the suite error with
@@ -105,7 +114,7 @@ fi
 # a green result for a run that exercised nothing.
 set +e
 RUN_LOG="$(mktemp)"
-ssh -o BatchMode=yes "$HOST" -- "cd '$REMOTE_TREE' && \
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- "cd '$REMOTE_TREE' && \
     PATH='${SDK}/platform-tools:'\$PATH \
     ANDROID_SDK_ROOT='${SDK}' ANDROID_AVD_HOME='\$HOME/.android/avd' \
     FIPS_QEMU_LANE=1 \
@@ -113,8 +122,9 @@ ssh -o BatchMode=yes "$HOST" -- "cd '$REMOTE_TREE' && \
     FIPS_QEMU_VENUE=qemu FIPS_QEMU_HOST='${HOST}' \
     FIPS_QEMU_DESTINATION='${DESTINATION}' \
     FIPS_QEMU_CHECK_GATE='${FIPS_QEMU_CHECK_GATE:-}' \
-    TOLLGATE_GATE_URL='${TOLLGATE_GATE_URL:-}' \
+    FIPS_QEMU_EXIT_PORT='${FIPS_QEMU_EXIT_PORT:-19284}' \
     FIPS_QEMU_EXIT_URL='${FIPS_QEMU_EXIT_URL:-}' \
+    TOLLGATE_GATE_URL='${TOLLGATE_GATE_URL:-}' \
     ${FIPS_QEMU_APK:+PHONE_EXIT_APK='${REMOTE_APK_PATH}'} \
     ${FIPS_QEMU_APK_SHA256:+PHONE_EXIT_APK_SHA256='${FIPS_QEMU_APK_SHA256}'} \
     '${REMOTE_PYTHON}' -m pytest tests/phone/test_qemu_android_fips_lane.py -v \
@@ -150,8 +160,18 @@ PY
 rm -f "$RUN_LOG"
 
 echo "== collect evidence =="
-rsync -a "$HOST:$REMOTE_TREE/${RESULTS}/" "$RESULTS/" 2>/dev/null || true
-ssh -o BatchMode=yes "$HOST" -- "rm -rf '$(dirname "$REMOTE_TREE")'" 2>/dev/null || true
+# Collection is fatal, not best-effort: the remote tree is deleted on the next
+# line, so a silently failed rsync leaves a green run with no artifacts and no
+# way to recover them.
+if ! rsync -a "$HOST:$REMOTE_TREE/${RESULTS}/" "$RESULTS/"; then
+    echo "run-lane: evidence collection failed; leaving ${REMOTE_TREE} on ${HOST}" >&2
+    echo "run-lane: fetch it by hand before the next run overwrites it" >&2
+    exit 6
+fi
+# Delete the run tree ONLY — never its parent. `$(dirname "$REMOTE_TREE")` is
+# $REMOTE_HOME, which took ~/android-sdk, ~/.android, ~/.prta-lane-venv and
+# ~/.ssh/authorized_keys with it on the first real run.
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- "rm -rf -- '$REMOTE_TREE/'" 2>/dev/null || true
 
 echo "== stop guest =="
 scripts/qemu-android/stop-guest.sh "$HOST" "$SERIAL" || true

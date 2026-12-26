@@ -33,9 +33,13 @@ _RADIO_ONLY = "physical_radio"
 
 # Observations that only a running client can produce. A physical venue with
 # none of these is a device that was plugged in, not a radio that was exercised.
-_RUNTIME_OBSERVATIONS = frozenset({
-    "request_sent", "exit_received", "byte_count", "radio_link_up",
+# A *client-side* observation is required: `byte_count` alone is the exit's
+# view of traffic and says nothing about the device's own link, so it does not
+# certify radio behaviour on its own.
+_CLIENT_OBSERVATIONS = frozenset({
+    "request_sent", "radio_link_up",
 })
+_RUNTIME_OBSERVATIONS = _CLIENT_OBSERVATIONS | {"exit_received", "byte_count"}
 
 
 class ClaimError(Exception):
@@ -77,11 +81,13 @@ class EvidenceClaim:
 
         A physical device that was merely present proves nothing about its
         radio; a run logged under a physical venue but executed on an emulator
-        is still an emulator run.
+        is still an emulator run. The observation must come from the client
+        side — an exit-side byte count alone says nothing about the device's
+        link, so it does not satisfy this on its own.
         """
         if self.venue != "physical" or self.emulator:
             return False
-        return bool(_RUNTIME_OBSERVATIONS & set(self.observed))
+        return bool(_CLIENT_OBSERVATIONS & set(self.observed))
 
     # -- asking it to prove something -------------------------------------
 
@@ -156,11 +162,12 @@ def forwarding_observations(sent: bool, connections: int, bytes_seen: int,
     can never satisfy :meth:`EvidenceClaim.proves_forwarding`, so a run that
     genuinely forwarded would report as unproven.
 
-    ``sent`` is the guest's own report that the probe left (a non-zero exit from
-    the probe command). ``connections`` and ``bytes_seen`` are the listener's
-    independent count. Neither is inferred from the other: a connection the
-    listener accepted while our probe failed is not attributed to us, and a
-    send that produced no bytes is not a byte count.
+    ``sent`` is the guest's own report that the probe left — the lane treats a
+    zero exit status from the probe command as that witness. ``connections``
+    and ``bytes_seen`` are the listener's independent count. Neither is inferred
+    from the other: a connection the listener accepted while our probe failed
+    is not attributed to us, and a send that produced no bytes is not a byte
+    count.
     """
     observed: list[str] = []
     if sent:

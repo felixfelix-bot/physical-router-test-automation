@@ -28,6 +28,8 @@ case "$ACTION" in
   start)
     # The listener is owned by the test process; this only marks the window and
     # truncates the log, so a count cannot include a previous run's traffic.
+    # Call it BEFORE the probe is driven: `start` empties the log, so calling
+    # it afterwards would erase the accepts it is meant to count.
     : > "$LOG"
     date +%s%3N > "${STATE}.start"
     echo "EXIT_PROBE_WINDOW_START=$(cat "${STATE}.start")"
@@ -38,8 +40,13 @@ case "$ACTION" in
         echo "exit-request-count: no window was started" >&2
         exit 2
     fi
-    requests=$(grep -c '^ACCEPT ' "$LOG" 2>/dev/null || echo 0)
-    bytes=$(awk '/^ACCEPT /{sum+=$3} END{print sum+0}' "$LOG" 2>/dev/null || echo 0)
+    # `grep -c` PRINTS 0 and exits 1 when there is no match; `|| echo 0` then
+    # appends a second bare 0, so EXIT_REQUESTS became "0\n0". Count in a way
+    # that cannot print twice.
+    requests=$(grep -c '^ACCEPT ' "$LOG" 2>/dev/null || true)
+    requests=${requests:-0}
+    bytes=$(awk '/^ACCEPT /{sum+=$3} END{print sum+0}' "$LOG" 2>/dev/null || true)
+    bytes=${bytes:-0}
     echo "EXIT_REQUESTS=${requests}"
     echo "EXIT_BYTES=${bytes}"
     echo "EXIT_PROBE_WINDOW_MS=$(( $(date +%s%3N) - $(cat "${STATE}.start") ))"
