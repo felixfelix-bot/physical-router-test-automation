@@ -1,5 +1,89 @@
 PRTA-REVIVE / t_a4aa351d — REPORT
 
+## PRTA-1 / t_137de3f5 — QEMU Android FIPS/fips-exit acceptance lane (2026-12-26)
+
+Branch `pr/qemu-android-fips-lane` (worktree
+`/home/c08r4d0r/worktrees/prta-qemu-android-lane`), based on `02bb9a1`. That base
+is the pinned phone-exit APK lane PR #16 / upstream #365 was to carry; it was
+never merged to `fork/main`, so this rail stacks on it rather than duplicating it.
+The diff adds 16 files / 2435 lines and touches none of the base's.
+
+### What it adds
+
+An opt-in, hermetic QEMU/Android-VM acceptance rail for the phone-exit lane, so a
+KVM host with no attached phone can still run it, plus the machinery that keeps
+an emulator run from being presented as radio evidence.
+
+- `lib/android_qemu_lane.py` — the plan (host, SDK, per-run AVD, interpreter),
+  `summarize_run()`/`RunVerdict` reading pytest's own summary line.
+- `lib/android_apk_gate.py` — offline ABI gate over the APK's zip directory.
+- `lib/android_fips_evidence.py` — `EvidenceClaim`: `assert_may_prove()` raises
+  when the observations do not support the claim; `10.0.2.2` is refused as a
+  forwarding proof.
+- `lib/tollgate_venue.py` — keeps the live same-network v1 gate apart from a
+  fips-exit (MAC/captive-portal vs npub-bound paid forwarding).
+- `scripts/qemu-android/{provision-host,start-guest,stop-guest,run-lane,restart-guest,exit-request-count}.sh`
+- `tests/unit/test_android_{apk_gate,fips_evidence,qemu_lane}.py`,
+  `tests/unit/test_tollgate_venue.py`, `tests/phone/test_qemu_android_fips_lane.py`
+- `docs/qemu-android-fips-lane.md`
+
+### Measured run
+
+On **t440** (`/dev/kvm`, AVD `prta-fips-guest`, guest `emulator-5554`, Android 14,
+`ro.product.cpu.abi=x86_64`), through the documented entry point
+`scripts/qemu-android/run-lane.sh`:
+
+```
+======================== 8 passed, 1 skipped in 29.73s =========================
+== verdict ==
+  passed=8 failed=0 errors=0 skipped=1
+```
+
+The skip is `test_exit_venue_is_only_the_exit_when_one_is_named`: no
+`FIPS_QEMU_EXIT_URL` was set, because standing up a local fips-exit is LAB-1's
+scope. It skips rather than passes for exactly that reason.
+
+Preserved artifacts on x280 under `results/qemu-android/qemu-android/`:
+`claim.json` (`observed [request_sent, exit_received, byte_count]`,
+`proves.forwarding=true`, `proves.physical_radio=false`), `exit-requests.log`
+(`ACCEPT 1 17`), `gate-presence.json` (v1 gate 200, `may_serve_as_exit=false`),
+`restart.txt` (`RESTART_BEFORE=3597 RESTART_AFTER=3921 RESTART_SAME_PID=false`),
+`launch.txt` (`Status: ok / LaunchState: COLD`).
+
+### Tests and coverage (measured on x280)
+
+`tests/unit/test_{android_apk_gate,android_fips_evidence,android_qemu_lane,tollgate_venue}.py`
+plus `tests/phone/test_qemu_android_fips_lane.py` and
+`tests/phone/test_phone_exit_apk.py`: **49 passed, 15 skipped** — the skips are the
+opt-in rail and the physical-device lane, inert by design.
+
+Coverage of the four new `lib/` modules: **94%** — `android_apk_gate` 94,
+`android_fips_evidence` 89, `android_qemu_lane` 98, `tollgate_venue` 94.
+
+### Docs corrected this attempt
+
+Reading the artifacts back found three places where the docs quoted numbers the
+run did not produce: the restart block (`5871/6024` — the artifact says
+`3597/3921/6365`), the request counter (`EXIT_BYTES=24` — the artifact says 17),
+and the artifact table (it listed `emulator.log` as a local file, but
+`start-guest.sh` writes that on the **remote** host and `run-lane.sh` never
+collects it). All three are fixed, and `emulator.log` collection is named as a
+follow-up rather than claimed.
+
+### What this is not
+
+Not physical-radio evidence: an emulator has no radio, no modem and no hotspot.
+The run proves the client end and exit-side receipt, and `claim.json` says
+`physical_radio: false` on its face. No router was mutated (the default plan is
+read-only; mutation needs `FIPS_QEMU_MUTATE_ROUTER=1`). No credentials are
+committed.
+
+### Not done
+
+- Cross-family cold review published to the PR.
+- Merge to `fork/main` — the card's terminal condition.
+- `emulator.log` collection (named follow-up).
+
 ## Phone-exit APK lane (2026-12-04)
 
 Added six real-device acceptance tests and ADBDevice-based UI helper; see

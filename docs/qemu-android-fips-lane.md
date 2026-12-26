@@ -239,7 +239,8 @@ The one skip is `test_exit_venue_is_only_the_exit_when_one_is_named`: no
 `FIPS_QEMU_EXIT_URL` was set because standing up a local fips-exit is LAB-1's
 scope. It skips rather than passes for exactly that reason.
 
-Artifacts under `results/qemu-android/qemu-android/`:
+Artifacts under `results/qemu-android/qemu-android/` (quoted verbatim from that
+run; `results/` is gitignored, so these are the run's own files, not retyped):
 
 ```json
 // claim.json
@@ -255,7 +256,7 @@ ACCEPT 1 17
 // launch.txt
 Status: ok / LaunchState: COLD
 // restart.txt
-RESTART_BEFORE=5871  RESTART_AFTER=6024  RESTART_SAME_PID=false
+RESTART_BEFORE=3597  RESTART_AFTER=3921  RESTART_SAME_PID=false
 // gate-presence.json
 role=tollgate-v1-gate url=http://192.168.97.1:2121/ reachable=true status=200
 may_serve_as_exit=false
@@ -272,9 +273,15 @@ reports what the exit side accepted:
 
 ```
 EXIT_REQUESTS=1
-EXIT_BYTES=24
-EXIT_PROBE_WINDOW_MS=2014
+EXIT_BYTES=17
+EXIT_PROBE_WINDOW_MS=<window, ms>
 ```
+
+`EXIT_REQUESTS`/`EXIT_BYTES` are what the script derives from the same
+`exit-requests.log` line the test writes (`ACCEPT 1 17` → one request, 17 bytes).
+The window figure is wall-clock and is **not** part of the preserved artifacts,
+so it is shown as a field, not a number: quoting one here would be inventing a
+measurement.
 
 It is a counter, not a tracer: it does not read payloads and does not attribute a
 request to a buyer — attribution is the exit's job. Its purpose is narrow and
@@ -283,13 +290,14 @@ worth stating: it makes "the app said it worked" insufficient on its own.
 ## Restart-recovery hook
 
 `scripts/qemu-android/restart-guest.sh` force-stops the client, waits for the
-process to actually go, relaunches it, and reports what came back:
+process to actually go, relaunches it, and reports what came back. From the same
+run's `restart.txt`:
 
 ```
-RESTART_BEFORE=4821
-RESTART_AFTER=5203
+RESTART_BEFORE=3597
+RESTART_AFTER=3921
 RESTART_SAME_PID=false
-RESTART_ELAPSED_MS=2314
+RESTART_ELAPSED_MS=6365
 ```
 
 The rail asserts it produced a parseable observation and that the process was
@@ -307,15 +315,23 @@ default run touches no router at all — the QEMU venue proves the client end.
 
 ## Artifacts
 
-Under `FIPS_QEMU_RESULTS`:
+Under `FIPS_QEMU_RESULTS` (measured run; `results/` is gitignored, so the tree is
+not in the diff — the file list is what the run actually left on disk):
 
 | File | Contents |
 |---|---|
-| `emulator.log` | the guest's boot log |
 | `launch.txt`, `launch-logcat.txt` | install/launch result and the runtime fatal scan |
 | `exit-requests.log` | one `ACCEPT` line per connection the exit side saw |
 | `claim.json` | the `EvidenceClaim` the run produced, including what it does not prove |
+| `gate-presence.json` | the same-network v1 gate probe (only with `FIPS_QEMU_CHECK_GATE=1`) |
 | `restart.txt` | the restart hook's raw output |
+
+`start-guest.sh` also writes the emulator's own stdout to
+`<remote results>/emulator.log` on the lane host. That file is **not** collected
+back into `FIPS_QEMU_RESULTS` — the measured run's results tree has no
+`emulator.log`, so it is listed here as a host-side artifact, not a local one.
+Collecting it is a named follow-up; claiming it as a local artifact would be
+wrong, which is why it is called out rather than quietly dropped.
 
 Greppable stdout markers: `QEMU_ANDROID_ARTIFACT`, `QEMU_ANDROID_ABI`,
 `QEMU_ANDROID_VENUE`, `QEMU_ANDROID_EXIT_SIDE`, `QEMU_ANDROID_RESTART`.
