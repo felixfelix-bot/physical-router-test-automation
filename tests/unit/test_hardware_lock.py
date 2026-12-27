@@ -3,28 +3,49 @@
 PRTA-REVIVE: when tollgate_lab is not installed, the module delegates to the
 ONE machine-global bench lease instead of writing /tmp/tollgate_hardware.lock.
 These tests exercise the fallback path against a temp lease file.
+
+The fallback branch is loaded DETERMINISTICALLY: requirements.txt installs
+tollgate-lab, so `import lib.hardware_lock` takes the *delegating* branch on CI
+and defines no `_held_lock` at all — the fallback contract these tests pin
+would silently go untested (or error at fixture setup). Blocking the
+tollgate_lab import for one private module instance keeps the code under test
+being THIS repo's fallback on every host, without mutating sys.modules for the
+rest of the process or touching the real machine lease (every test pins
+TOLLGATE_BENCH_LOCK to a tmp path).
 """
 
-import os
+import importlib.util
+import sys
+from pathlib import Path
 
 import pytest
 
 from lib.bench_lock import bench_state
 
-# Import the fallback implementation directly: the tollgate_lab path (when
-# installed) is that package's own contract, not this repo's.
-import lib.hardware_lock as hl
+FALLBACK_MODULE = Path(__file__).resolve().parents[2] / "lib" / "hardware_lock.py"
+
+# Populated per test by isolated_bench_lock: a private instance of
+# lib/hardware_lock.py loaded with the tollgate_lab import blocked.
+hl = None
 
 
 @pytest.fixture(autouse=True)
 def isolated_bench_lock(tmp_path, monkeypatch):
+    global hl
     path = tmp_path / "bench-lease.lock"
     monkeypatch.setenv("TOLLGATE_BENCH_LOCK", str(path))
-    # reset any lock held by a previous test in this process
-    if hl._held_lock is not None:  # noqa: SLF001 - test-only introspection
-        hl._held_lock.release()
-        hl._held_lock = None
+    # `None` in sys.modules makes the tollgate_lab import raise ImportError,
+    # which is exactly the branch under test (reverted at teardown).
+    monkeypatch.setitem(sys.modules, "tollgate_lab.hardware.lock", None)
+    spec = importlib.util.spec_from_file_location(
+        "_prta_hardware_lock_fallback_under_test", FALLBACK_MODULE
+    )
+    hl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hl)
     yield path
+    # a fresh module instance per test means no cross-test lock is carried
+    # over; release whatever this test took so the lease file is left free.
+    hl.release_hardware_lock()
 
 
 class TestReadLock:

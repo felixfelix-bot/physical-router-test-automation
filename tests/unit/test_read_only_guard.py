@@ -66,7 +66,18 @@ def test_reads_still_work_in_read_only_mode(monkeypatch):
     router.enable_read_only()
     router.ssh("uci -q get dhcp.lan.ra")
     router.api_status("/")  # read path: SSH-backed curl to the backend
-    assert len(ssh_calls) == 2
+    # 3, not 2: api_status now issues a busybox `wget -S` status-line fallback
+    # after the curl when the curl shim yields no HTTP code (fix #319 for
+    # nr7101 curl shims). Still reads only, which is the invariant here.
+    assert len(ssh_calls) == 3
+    assert ssh_calls[0].startswith("uci -q get ")
+    assert ssh_calls[1].startswith("curl -s -o /dev/null")
+    assert ssh_calls[2].startswith("wget -S -q -O /dev/null")
+    # and none of those three commands is a mutation (the point of the guard)
+    for command in ssh_calls:
+        assert not any(
+            verb in command for verb in ("uci set", "uci commit", "uci delete", ">>", "rm ")
+        ), command
 
 
 def test_guard_names_the_incident():

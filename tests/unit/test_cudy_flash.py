@@ -17,6 +17,7 @@ between an operator and a bricked WR3000:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import os
 import re
@@ -563,18 +564,57 @@ def test_the_lock_policy_is_explicit_and_does_not_silently_take_the_bench_flock(
 
 
 def test_no_credential_literal_leaks_into_the_new_sources():
-    """The lab default lives in tests/browser/admin_spa.spec.mjs — and ONLY there.
+    """The lab password convention is env-only — no source may carry a literal.
 
-    The literal is *derived from that file at runtime* rather than written here,
-    so this test cannot itself become the leak it guards against.
+    The convention reference (``tests/browser/admin_spa.spec.mjs``) used to
+    default the env var to a committed literal; that credential was removed, so
+    the spec now reads the env var with no fallback at all. That is the stronger
+    form of this test's intent: there is no literal left to leak, so assert both
+    halves — the convention carries no ``||`` fallback, and none of the new
+    sources assigns any password-shaped name a string literal.
     """
     convention = PROJECT_ROOT / cf.PASSWORD_CONVENTION_REF
     assert convention.is_file(), cf.PASSWORD_CONVENTION_REF
-    match = re.search(r"TOLLGATE_LUCI_PASSWORD\s*\|\|\s*'([^']+)'", convention.read_text(encoding="utf-8"))
-    assert match, "the repo's password convention moved — update PASSWORD_CONVENTION_REF"
-    literal = match.group(1)
+    convention_source = convention.read_text(encoding="utf-8")
+    assert "process.env.TOLLGATE_LUCI_PASSWORD" in convention_source, (
+        "the repo's password convention moved — update PASSWORD_CONVENTION_REF"
+    )
+    # No `|| '<literal>'` / `|| "<literal>"` fallback may reappear: that is the
+    # exact shape of the credential this guard exists to keep out.
+    assert not re.search(
+        r"TOLLGATE_LUCI_PASSWORD\s*\|\|\s*['\"][^'\"]+['\"]", convention_source
+    ), "the lab password convention must stay env-only (no literal fallback)"
+    # ...and the consumers must not carry a hardcoded password of their own.
+    # Walk the real AST rather than the text: only a string literal assigned to
+    # (or or-defaulted into) a password-shaped name counts, so a constant that
+    # merely *names* the convention (PASSWORD_CONVENTION_REF = "<path>") and
+    # prose in docstrings/comments are both correctly ignored.
+    password_name = re.compile(r"(?i)(pass|passwd|password|pw)$")
     for relative in ("lib/cudy_flash.py", "scripts/cudy-flash.py", "tests/unit/test_cudy_flash.py"):
-        assert literal not in (PROJECT_ROOT / relative).read_text(encoding="utf-8"), relative
+        tree = ast.parse((PROJECT_ROOT / relative).read_text(encoding="utf-8"))
+        found = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets, value = node.targets, node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                targets, value = [node.target], node.value
+            else:
+                continue
+            literals = (
+                [value] if isinstance(value, ast.Constant) else
+                [v for v in value.values if isinstance(v, ast.Constant)]
+                if isinstance(value, ast.BoolOp) else
+                []
+            )
+            for literal in literals:
+                if not (isinstance(literal.value, str) and literal.value):
+                    continue
+                for target in targets:
+                    name = getattr(target, "id", None) or getattr(target, "attr", None) or ""
+                    if password_name.search(name):
+                        found.append(f"{name} = {literal.value!r}")
+        assert not found, f"{relative} carries credential literal(s): {found}"
+
 
 
 def test_vendor_password_comes_from_env_only(monkeypatch):
