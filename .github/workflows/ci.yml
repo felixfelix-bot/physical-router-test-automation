@@ -51,7 +51,10 @@ on:
 # =============================================================================
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    # Pin the runner image: ubuntu-latest now resolves to ubuntu-26.04, where
+    # Playwright 1.59.1 refuses to install chromium ("does not support
+    # chromium on ubuntu26.04-x64"), which broke this job for every branch.
+    runs-on: ubuntu-24.04
     steps:
       # Checkout repository code
       - uses: actions/checkout@v4
@@ -217,7 +220,8 @@ jobs:
     needs: [test-ui]
     # Only run on push to main (not PRs)
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
+    # Same reason as the lint job: keep Playwright installable (ubuntu-26.04 unsupported).
+    runs-on: ubuntu-24.04
     env:
       # Enable publish mode
       TOLLGATE_PUBLISH: true
