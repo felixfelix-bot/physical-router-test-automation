@@ -52,11 +52,14 @@ find_exit_binary() {
         echo "$FIPS_EXIT_BINARY"
         return 0
     fi
-    # 2. Pre-built release in the repo
+    # 2. Pre-built release in the repo. The release is a version *directory*;
+    #    the executable is the `fips-exit` file inside it. Test for a real file
+    #    (a directory passes `-x`, which is how the version dir itself was
+    #    once resolved and `start` then died with "Is a directory").
     for candidate in \
-        "$REPO_ROOT/../fips-exit-bin/fips-exit-0.3.0-x86_64-unknown-linux-gnu" \
-        "$HOME/repos/fips-exit-bin/fips-exit-0.3.0-x86_64-unknown-linux-gnu"; do
-        if [ -x "$candidate" ]; then
+        "$REPO_ROOT/../fips-exit-bin/fips-exit-0.3.0-x86_64-unknown-linux-gnu/fips-exit" \
+        "$HOME/repos/fips-exit-bin/fips-exit-0.3.0-x86_64-unknown-linux-gnu/fips-exit"; do
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
             echo "$candidate"
             return 0
         fi
