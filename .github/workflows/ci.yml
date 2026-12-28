@@ -45,15 +45,17 @@ on:
 # =============================================================================
 # Job 1: Lint/Collect Tests
 # =============================================================================
-# Runs on standard GitHub-hosted ubuntu-latest runner (no hardware needed)
+# Runs on a standard GitHub-hosted runner (no hardware needed).
+# PINNED to ubuntu-24.04, NOT ubuntu-latest: `ubuntu-latest` moved to
+# ubuntu-26.04, where `npx playwright install --with-deps` dies with
+# "Playwright does not support chromium on ubuntu26.04-x64". A floating
+# runner label is how a lint job turns red on a repository that did not
+# change; the pin is the fix and it is also the guard against the next move.
 # Purpose: Validate code quality, check imports, verify test collection
 # Status: Always runs (not conditional)
 # =============================================================================
 jobs:
   lint:
-    # Pin the runner image: ubuntu-latest now resolves to ubuntu-26.04, where
-    # Playwright 1.59.1 refuses to install chromium ("does not support
-    # chromium on ubuntu26.04-x64"), which broke this job for every branch.
     runs-on: ubuntu-24.04
     steps:
       # Checkout repository code
@@ -220,7 +222,9 @@ jobs:
     needs: [test-ui]
     # Only run on push to main (not PRs)
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    # Same reason as the lint job: keep Playwright installable (ubuntu-26.04 unsupported).
+    # Pinned for the same reason as `lint`: this job installs Playwright
+    # browsers, and `ubuntu-latest` is now ubuntu-26.04, which Playwright
+    # does not support.
     runs-on: ubuntu-24.04
     env:
       # Enable publish mode
