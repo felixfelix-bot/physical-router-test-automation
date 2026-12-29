@@ -42,12 +42,41 @@ are different services and must never be conflated.
 
 ## Standing up the local fips-exit
 
+### Prerequisites
+
+- **passwordless sudo** — `fips-exitd` needs root for TUN device creation and
+  nftables rules
+- **/dev/net/tun** — the daemon creates a TUN device (`fipsexit0`)
+- **nftables** (`nft`) — firewall rules for client forwarding
+- **iproute2** (`ip`) — route management
+- **fips-exit release binaries** — `fips-exit`, `fips-exitd`, `fips-exit-payd`
+
+### Architecture
+
+A fips-exit is three programs working together:
+
+| Program | Role | Privilege |
+|---------|------|-----------|
+| `fips-exitd` | Daemon: moves packets between the mesh and a TUN device | root (TUN, nftables) |
+| `fips-exit` | Admin script: client list, routes, NAT, firewall | root (for `up`/`down`) |
+| `fips-exit-payd` | HTTP payment service: serves `/v1/terms` on :5170 | root (reads daemon socket) |
+
+The setup script starts `fips-exitd` and `fips-exit-payd` as root via
+`sudo systemd-run --scope`, writes a config file, then calls `fips-exit up`
+to apply routes and firewall rules.
+
+### Start
+
 ```bash
 # From the PRTA repo root:
 scripts/qemu-android/setup-local-exit.sh start
 
 # Verify it's answering:
 curl http://127.0.0.1:5170/v1/terms
+
+# Verify the daemon is running:
+sudo FIPS_EXIT_DIR=~/.local/share/fips-exit-lab \
+  ~/repos/fips-exit-bin/fips-exit-0.3.0-x86_64-unknown-linux-gnu/fips-exit status
 
 # Use it with the QEMU lane:
 export FIPS_QEMU_EXIT_URL=http://$(hostname -I | awk '{print $1}'):5170
@@ -58,17 +87,34 @@ export FIPS_QEMU_EXIT_URL=http://$(hostname -I | awk '{print $1}'):5170
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `FIPS_EXIT_TEST_MINT` | `http://127.0.0.1:3338` | Test mint URL |
-| `FIPS_EXIT_PORT` | `5170` | Exit listen port |
+| `FIPS_EXIT_PORT` | `5170` | Exit listen port (HTTP terms) |
 | `FIPS_EXIT_HOST` | `0.0.0.0` | Bind address (must be reachable from QEMU guest) |
 | `FIPS_EXIT_DATA_DIR` | `~/.local/share/fips-exit-lab` | State directory |
+| `FIPS_EXIT_RELEASE_DIR` | auto-detected | Override release directory path |
 
 ### Binary resolution
 
-The script looks for a fips-exit binary in this order:
-1. `FIPS_EXIT_BINARY` env var (explicit override)
-2. `~/repos/fips-exit-bin/fips-exit-0.3.0-x86_64-unknown-linux-gnu`
-3. `~/repos/fips-exit-src/target/release/fips-exit` (source build)
-4. `fips-exit` on PATH
+The script looks for a release directory containing `fips-exit`, `fips-exitd`,
+and `fips-exit-payd` in this order:
+1. `FIPS_EXIT_RELEASE_DIR` env var (explicit override)
+2. `~/repos/fips-exit-bin/fips-exit-0.3.0-x86_64-unknown-linux-gnu/`
+3. `~/repos/fips-exit-src/target/release/` (source build)
+
+### Config file
+
+The script writes a config to `$FIPS_EXIT_DATA_DIR/config`:
+
+```
+ACCESS=paid
+PRICE_MSAT_PER_GB=2000000
+PACKAGES="1gb:1GB:1500:30"
+MINTS="<test-mint-url>"
+PAY_PORT=5170
+TUN=fipsexit0
+```
+
+The `FIPS_EXIT_DIR` env var tells both `fips-exit` and `fips-exit-payd` where
+to find this config.
 
 ## Teardown (rollback)
 
@@ -76,10 +122,19 @@ The script looks for a fips-exit binary in this order:
 scripts/qemu-android/setup-local-exit.sh stop
 ```
 
-This:
-1. Stops the systemd user scope `fips-exit-lab`
-2. Removes `~/.local/share/fips-exit-lab/` (including the throwaway nsec)
-3. Leaves no persistent systemd units, no installed packages, no router changes
+This, in order:
+1. Runs `fips-exit down` — removes the nftables table (`inet fips_exit`),
+   IP rules, routes, and firewall rules
+2. Stops the `fips-exit-lab-payd` scope — kills `fips-exit-payd`, releasing :5170
+3. Stops the `fips-exit-lab-daemon` scope — kills `fips-exitd`, removing the
+   `fipsexit0` TUN device
+4. Removes `$FIPS_EXIT_DATA_DIR/` — config, nsec, clients, sockets, state
+
+After teardown:
+- `curl http://127.0.0.1:5170/v1/terms` → connection refused
+- `sudo nft list table inet fips_exit` → table absent
+- `ip link show fipsexit0` → device not found
+- No persistent systemd units remain (scopes are transient)
 
 ## Running the venue detection tests
 
@@ -98,7 +153,8 @@ pytest tests/unit/test_lab_venue.py -v
 | Same-network v1 TollGate is live and reachable | Physical radio behaviour |
 | No fips-exit exists on the network (before setup) | Real-phone hotspot/Doze behaviour |
 | Local fips-exit can be stood up reversibly | Packet forwarding on a physical device |
-| v1 gate cannot be mislabelled as exit | Full E2E with payment |
+| fips-exitd + fips-exit-payd start and answer on :5170 | Full E2E with payment |
+| v1 gate cannot be mislabelled as exit | Mesh routing (no real mesh in lab) |
 
 ## E2E-1 dependency
 
@@ -118,6 +174,9 @@ availability.
 |------|---------|
 | `tests/api/test_lab_venue.py` | Venue detection tests (network-dependent) |
 | `tests/unit/test_lab_venue.py` | Offline unit tests for probe helpers |
+| `tests/unit/test_setup_local_exit_invocation.py` | Guards: every fips-exit subcommand the script invokes must exist |
+| `tests/unit/test_setup_local_exit_binary.py` | Guards: release directory resolution |
+| `tests/unit/test_setup_local_exit_smoke.py` | Live start/stop smoke test (opt-in PRTA_LIVE_EXIT_SMOKE=1) |
 | `scripts/qemu-android/setup-local-exit.sh` | Local fips-exit setup/teardown |
 | `lib/tollgate_venue.py` | Venue role system (gate vs exit) |
 | `docs/lab1-venue.md` | This document |
