@@ -10,11 +10,18 @@
 #   scripts/qemu-android/start-guest.sh [host] [avd] [serial] [results]
 set -euo pipefail
 
-HOST="${1:-${FIPS_QEMU_HOST:-t440}}"
+HOST="${1-${FIPS_QEMU_HOST-t440}}"
 AVD="${2:-${FIPS_QEMU_AVD:-prta-fips-guest}}"
 SERIAL="${3:-${PHONE_EXIT_SERIAL:-emulator-5554}}"
 RESULTS="${4:-${FIPS_QEMU_RESULTS:-results/qemu-android}}"
-remote() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- "$@"; }
+case "$HOST" in
+    ''|localhost|127.0.0.1)
+        remote() { bash -c "$*"; }
+        ;;
+    *)
+        remote() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" -- "$@"; }
+        ;;
+esac
 
 # Resolve the SDK to an absolute remote path. A literal $HOME in the default
 # would be single-quoted by remote() and never expanded on the far side, which
@@ -24,7 +31,25 @@ if [ -z "${FIPS_QEMU_SDK:-}" ]; then
 else
     SDK="$FIPS_QEMU_SDK"
 fi
-BOOT_TIMEOUT="${FIPS_QEMU_BOOT_TIMEOUT:-900}"
+# TCG boots Android substantially more slowly than KVM; measured cold boots can
+# still be starting system services after 20 minutes. Keep the override explicit.
+if [ "${FIPS_QEMU_ALLOW_NO_KVM:-}" = "1" ]; then
+    ACCEL=off
+    DEFAULT_BOOT_TIMEOUT=3600
+else
+    ACCEL=auto
+    DEFAULT_BOOT_TIMEOUT=900
+fi
+BOOT_TIMEOUT="${FIPS_QEMU_BOOT_TIMEOUT:-$DEFAULT_BOOT_TIMEOUT}"
+
+AVDS="$(remote "'${SDK}/emulator/emulator' -list-avds")" || {
+    echo "start-guest: could not list AVDs with ${SDK}/emulator/emulator -list-avds" >&2
+    exit 3
+}
+if ! grep -Fx -- "$AVD" <<<"$AVDS" >/dev/null; then
+    echo "start-guest: unknown AVD '${AVD}'; available AVDs: $(tr '\n' ' ' <<<"$AVDS")" >&2
+    exit 3
+fi
 
 echo "  starting ${AVD} on ${HOST} (headless, cold boot, no snapshot)"
 remote "mkdir -p '${RESULTS}'"
@@ -47,7 +72,7 @@ case "$PORT" in
 esac
 remote "setsid nohup '${SDK}/emulator/emulator' -avd '${AVD}' \
     -no-window -no-audio -no-boot-anim -no-snapshot -wipe-data \
-    -gpu swiftshader_indirect -port ${PORT} \
+    -accel ${ACCEL} -gpu swiftshader_indirect -port ${PORT} \
     > '${RESULTS}/emulator.log' 2>&1 < /dev/null & echo started"
 
 echo "  waiting for the guest to finish booting (timeout ${BOOT_TIMEOUT}s)"
