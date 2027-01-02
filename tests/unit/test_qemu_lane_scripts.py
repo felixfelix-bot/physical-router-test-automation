@@ -104,6 +104,10 @@ fi
 printf 'adb %s\\n' "$*" >> "$CALL_LOG"
 case " $* " in
     *" emu kill "*) exit 0 ;;
+    # A ready TCG guest carries a scaled framework timeout (the supported
+    # configuration); answering 1 here would make the double describe the
+    # stock-image failure the lane's multiplier gate exists to catch.
+    *" shell getprop ro.hw_timeout_multiplier "*) printf '20\\n'; exit 0 ;;
     *" shell getprop "*) printf '1\\n'; exit 0 ;;
 esac
 """, encoding="utf-8")

@@ -139,6 +139,47 @@ while :; do
     sleep 10
 done
 
+# --- TCG timeout-multiplier gate ---------------------------------------------
+# Under -accel off the guest is 10-50x slower than native, but Android's
+# framework Watchdog keeps its fixed 60s deadline and SIGKILLs system_server
+# whenever its main thread blocks on work that would be instant on real
+# hardware. The guest then loses its framework services mid-run, which the lane
+# sees as `adb: failed to install ...: cmd: Can't find service: package`
+# (measured on x280 2027-01-02, runs #5-#7; logcat:
+# "Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS: Blocked in handler on main
+#  thread (main) for 110s" -> "*** GOODBYE!" -> zygote restart, every ~6 min).
+#
+# The accommodation is ro.hw_timeout_multiplier, which scales those framework
+# deadlines. It is a read-only ro. property: it cannot be set at runtime. Both
+# `emulator -prop ro.hw_timeout_multiplier=20` and
+# `emulator -append-userspace-opt ro.hw_timeout_multiplier=20` were probed on
+# x280 and neither lands (getprop stays empty). It must be present in the
+# system image's /build.prop.
+#
+# The property exists only once the guest is up, so the check runs here — after
+# the boot-wait, before the lane drives the guest. A stock image under TCG is
+# otherwise a failure a reader cannot diagnose from "Can't find service:
+# package", so name it explicitly.
+if [ "$ACCEL" = "off" ] && [ "${FIPS_QEMU_ALLOW_LOW_TIMEOUT_MULTIPLIER:-}" != "1" ]; then
+    multiplier="$(probe 'getprop ro.hw_timeout_multiplier')"
+    case "$multiplier" in
+        ''|*[!0-9]*) multiplier=1 ;;
+    esac
+    if [ "$multiplier" -lt 2 ]; then
+        {
+            echo "start-guest: the TCG guest reports ro.hw_timeout_multiplier='${multiplier}'."
+            echo "start-guest: without a scaled multiplier Android's framework Watchdog keeps"
+            echo "start-guest: its native 60s deadline and SIGKILLs system_server as soon as the"
+            echo "start-guest: lane drives the guest (symptom: \"cmd: Can't find service: package\")."
+            echo "start-guest: fix: set ro.hw_timeout_multiplier=20 in the system image's"
+            echo "start-guest:      /build.prop (see docs/qemu-android-fips-lane.md)."
+            echo "start-guest: to run anyway, set FIPS_QEMU_ALLOW_LOW_TIMEOUT_MULTIPLIER=1."
+        } >&2
+        exit 7
+    fi
+    echo "  timeout multiplier: ${multiplier}"
+fi
+
 remote "PATH='${SDK}/platform-tools:'\$PATH adb -s '${SERIAL}' \
     shell input keyevent 82 >/dev/null 2>&1 || true"
 remote "PATH='${SDK}/platform-tools:'\$PATH adb -s '${SERIAL}' devices"

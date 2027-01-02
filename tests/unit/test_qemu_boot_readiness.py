@@ -59,6 +59,10 @@ def _start_guest(tmp_path, *, boot_completed, window, activity, packages,
 printf 'adb %s\\n' "$*" >> "$CALL_LOG"
 case " $* " in
     *" emu kill "*) exit 0 ;;
+    # A ready TCG guest carries a scaled framework timeout; the boot-readiness
+    # tests are about the readiness predicate, not the multiplier gate, so the
+    # double reports the supported (patched-image) configuration.
+    *" getprop ro.hw_timeout_multiplier "*) printf '20\\n'; exit 0 ;;
     *" getprop sys.boot_completed "*)
         printf '{boot_completed}\\n'; exit 0 ;;
     *" dumpsys window "*)
