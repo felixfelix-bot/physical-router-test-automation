@@ -92,6 +92,95 @@ which is idempotent: it verifies KVM, provisions the remote interpreter (below),
 reports any missing SDK component (and only calls `sdkmanager` when the host can
 reach the repository), and creates the AVD.
 
+### Running on a host with no KVM (TCG)
+
+KVM is the supported configuration and the one the lane is designed around. A
+host **without** `/dev/kvm` can still run the lane under TCG (`-accel off`) with
+`FIPS_QEMU_ALLOW_NO_KVM=1`, but it is materially less reliable and needs one
+extra accommodation.
+
+#### Why TCG breaks the framework
+
+Under TCG the guest is **10-50x slower than native**. Android's framework
+Watchdog does not know it is running emulated: it keeps a **fixed 60 s
+deadline** and SIGKILLs `system_server` whenever its main thread blocks on work
+that would be instant on real hardware. Measured on x280 (2027-01-02):
+
+```
+W Watchdog: *** WATCHDOG KILLING SYSTEM PROCESS: Blocked in handler on main
+            thread (main) for 110s
+W Watchdog: *** GOODBYE!
+I Process : Sending signal. PID: <system_server> SIG: 9
+D Zygote  : begin preload          <- framework restarts; the loop repeats
+```
+
+The guest can therefore look ready for a moment — `dumpsys window` resolves,
+`pm list packages` = 223 — and lose its framework services seconds later. In the
+lane that surfaces as:
+
+```
+adb: failed to install app-debug.apk: cmd: Can't find service: package
+restart-guest.sh: cmd: Can't find service: activity
+```
+
+which reads like a lane bug but is the framework restarting under it. Three runs
+on x280 burned ~1 h each (a full TCG cold boot) to rediscover this.
+
+#### The fix: `ro.hw_timeout_multiplier`
+
+`android.os.Build.HW_TIMEOUT_MULTIPLIER` reads `ro.hw_timeout_multiplier` and
+scales those framework deadlines. It is a **read-only `ro.` property**, so it
+cannot be set at runtime — both of these were probed on x280 and **neither
+lands** (`getprop` stays empty):
+
+```sh
+emulator -prop ro.hw_timeout_multiplier=20 ...                 # does not land
+emulator -append-userspace-opt ro.hw_timeout_multiplier=20 ... # does not land
+```
+
+It must be present in the system image's `/build.prop`. Patch the image once:
+
+```sh
+# system.img is a GPT disk image; the ext4 system partition starts at LBA 2048.
+OFFSET=$((2048 * 512))
+MNT=$(mktemp -d)
+sudo mount -o loop,rw,offset=$OFFSET \
+    "$ANDROID_SDK_ROOT/system-images/android-34/google_apis/x86_64/system.img" "$MNT"
+if grep -q '^ro\.hw_timeout_multiplier=' "$MNT/build.prop"; then
+    sudo sed -i 's/^ro\.hw_timeout_multiplier=.*/ro.hw_timeout_multiplier=20/' "$MNT/build.prop"
+else
+    echo 'ro.hw_timeout_multiplier=20' | sudo tee -a "$MNT/build.prop" >/dev/null
+fi
+sudo umount "$MNT"
+```
+
+A multiplier of **20** is the value used in the field for TCG Android-14 guests;
+anything `>= 2` is accepted. The image's `build.prop` is **not** covered by
+AVB/dm-verity for the emulator's `google_apis` images, so no vbmeta re-signing is
+needed.
+
+#### The lane fails fast instead of misleading you
+
+`start-guest.sh` reads the multiplier as soon as the guest reports ready and
+**before** the lane drives it. On a TCG guest whose multiplier is unset (or `1`)
+it exits **7** with the diagnosis and the fix, rather than booting for an hour
+and then failing with `Can't find service: package`. To run anyway — e.g. to
+reproduce the failure, or on an image that sets the multiplier through a channel
+the probe cannot see — set:
+
+```sh
+FIPS_QEMU_ALLOW_LOW_TIMEOUT_MULTIPLIER=1
+```
+
+Accelerated (KVM) guests skip the check entirely: the multiplier is irrelevant
+when the guest is native-speed.
+
+#### Swap is not the cause
+
+Do not chase host swap first. Run #7 failed **identically with 8 GB of free
+swap**; the failure tracks the framework's fixed deadline, not memory pressure.
+Swap headroom helps a TCG boot finish, but it does not stop the Watchdog.
+
 ### The remote interpreter
 
 The lane host is a KVM box, not a Python dev box. It typically has **no pytest**

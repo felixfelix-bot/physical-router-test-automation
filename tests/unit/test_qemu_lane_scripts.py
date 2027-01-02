@@ -8,6 +8,7 @@ later edit could quietly undo.
 
 Each test here corresponds to a finding from the cross-family review of PR #20.
 """
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -65,6 +66,106 @@ def test_run_lane_collects_evidence_before_deleting_and_fails_on_a_bad_rsync():
 
 
 # --- HIGH: the hermetic claim must actually be implemented -------------------
+
+
+def _start_guest_with_stubs(tmp_path, *, host="localhost", avd="existing",
+                            timeout="1", allow_no_kvm="1"):
+    """Run start-guest.sh with recording doubles for its external commands."""
+    sdk = tmp_path / "sdk"
+    bin_dir = tmp_path / "bin"
+    (sdk / "emulator").mkdir(parents=True)
+    (sdk / "platform-tools").mkdir()
+    bin_dir.mkdir()
+    calls = tmp_path / "calls.log"
+
+    (bin_dir / "ssh").write_text(r"""#!/usr/bin/env bash
+printf 'ssh %s\n' "$*" >> "$CALL_LOG"
+if [ "$*" = "-- 'echo \$HOME'" ]; then
+    printf '%s\n' "$HOME"
+    exit 0
+fi
+if [[ "$*" == *"-list-avds"* ]]; then
+    printf 'existing\nother\n'
+    exit 0
+fi
+if [[ "$*" == *"shell getprop sys.boot_completed"* ]]; then
+    printf '1\n'
+fi
+exit 0
+""", encoding="utf-8")
+    (sdk / "emulator/emulator").write_text("""#!/usr/bin/env bash
+printf 'emulator %s\\n' "$*" >> "$CALL_LOG"
+if [ "${1:-}" = "-list-avds" ]; then
+    printf 'existing\nother\n'
+    exit 0
+fi
+""", encoding="utf-8")
+    (sdk / "platform-tools/adb").write_text("""#!/usr/bin/env bash
+printf 'adb %s\\n' "$*" >> "$CALL_LOG"
+case " $* " in
+    *" emu kill "*) exit 0 ;;
+    # A ready TCG guest carries a scaled framework timeout (the supported
+    # configuration); answering 1 here would make the double describe the
+    # stock-image failure the lane's multiplier gate exists to catch.
+    *" shell getprop ro.hw_timeout_multiplier "*) printf '20\\n'; exit 0 ;;
+    *" shell getprop "*) printf '1\\n'; exit 0 ;;
+esac
+""", encoding="utf-8")
+    for executable in (bin_dir / "ssh", sdk / "emulator/emulator",
+                       sdk / "platform-tools/adb"):
+        executable.chmod(0o755)
+
+    env = os.environ.copy()
+    env.update({
+        "PATH": f"{bin_dir}:{env['PATH']}",
+        "CALL_LOG": str(calls),
+        "FIPS_QEMU_HOST": host,
+        "FIPS_QEMU_AVD": avd,
+        "FIPS_QEMU_SDK": str(sdk),
+        "FIPS_QEMU_RESULTS": str(tmp_path / "results"),
+        "FIPS_QEMU_BOOT_TIMEOUT": timeout,
+        "FIPS_QEMU_ALLOW_NO_KVM": allow_no_kvm,
+    })
+    result = subprocess.run(["bash", str(SCRIPTS / "start-guest.sh")],
+                            check=False, capture_output=True, text=True, env=env)
+    return result, calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+
+def test_start_guest_runs_locally_and_disables_acceleration(tmp_path):
+    for host in ("", "localhost", "127.0.0.1"):
+        result, calls = _start_guest_with_stubs(tmp_path / (host or "empty"),
+                                                host=host)
+        assert result.returncode == 0, result.stderr + result.stdout
+        assert "timeout 1s" in result.stdout  # the explicit override still wins
+        assert "ssh " not in calls
+        assert "-accel off" in calls
+        assert "-no-snapshot" in calls and "-wipe-data" in calls
+
+
+def test_start_guest_keeps_ssh_and_auto_acceleration_for_a_remote_host(tmp_path):
+    result, calls = _start_guest_with_stubs(tmp_path, host="t440",
+                                            allow_no_kvm="", timeout="")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "ssh -o BatchMode=yes -o ConnectTimeout=10 t440" in calls
+    assert "-accel auto" in calls
+    assert "-accel off" not in calls
+    assert "timeout 900s" in result.stdout
+
+
+def test_start_guest_uses_a_tcg_boot_timeout_and_names_available_avds(tmp_path):
+    result, calls = _start_guest_with_stubs(tmp_path / "timeout", timeout="")
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "timeout 3600s" in result.stdout
+    assert "ssh " not in calls
+    assert "-list-avds" in calls
+
+    result, calls = _start_guest_with_stubs(tmp_path / "bad-avd", avd="missing")
+    assert result.returncode != 0
+    assert "missing" in result.stderr and "existing" in result.stderr
+    assert "other" in result.stderr
+    assert "emulator -list-avds" in calls
+    assert "emulator -avd" not in calls
+
 
 def test_start_guest_wipes_user_data_so_no_state_survives_a_run():
     """A shared AVD without -wipe-data carries the previous run's consent.

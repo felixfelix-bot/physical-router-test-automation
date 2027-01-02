@@ -32,7 +32,15 @@ def _detect_bind_address() -> str:
 
     Tries IPv4 first (127.0.0.1), falls back to IPv6 (::).
     See docs/known-issues.md#ipv4-loopback for why this is needed.
+
+    MOCK_MINT_BIND overrides the default. The QEMU lane needs the mint bound to
+    the host's LAN address (not loopback): the emulator guest reaches the host
+    through its NAT gateway, so a 127.0.0.1-bound mint is guest-local and
+    unreachable — the advert would name a mint the buyer can never spend at.
     """
+    override = os.environ.get("MOCK_MINT_BIND", "").strip()
+    if override:
+        return override
     for family, addr in [(socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::")]:
         try:
             s = socket.socket(family, socket.SOCK_STREAM)
@@ -49,7 +57,9 @@ _BIND_ADDRESS = _detect_bind_address()
 
 
 class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
-    address_family = socket.AF_INET if _BIND_ADDRESS != "::" else socket.AF_INET6
+    address_family = (
+        socket.AF_INET6 if ":" in _BIND_ADDRESS else socket.AF_INET
+    )
     daemon_threads = True
 from urllib.parse import urlparse
 
