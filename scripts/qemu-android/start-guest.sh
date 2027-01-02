@@ -75,6 +75,18 @@ remote "setsid nohup '${SDK}/emulator/emulator' -avd '${AVD}' \
     -accel ${ACCEL} -gpu swiftshader_indirect -port ${PORT} \
     > '${RESULTS}/emulator.log' 2>&1 < /dev/null & echo started"
 
+# Whole-run logcat capture. emulator.log is host-side and never contains the
+# guest's framework logs, which is where the undiagnosable failure lives:
+# Watchdog SIGKILLing system_server mid-lane. Capture from emulator start (the
+# device is not online yet; logcat-capture.sh retries until it is) so the next
+# death is attributable instead of inferred. Detached the same way as the
+# emulator, and killed by stop-guest.sh via its pidfile.
+LOGCAT_LOG="${RESULTS}/logcat.txt"
+LOGCAT_PID="${RESULTS}/logcat.pid"
+LOGCAT_CAPTURE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logcat-capture.sh"
+remote "setsid nohup '${LOGCAT_CAPTURE}' '${SERIAL}' '${LOGCAT_LOG}' '${LOGCAT_PID}' '${PORT}' \
+    > '${RESULTS}/logcat-capture.log' 2>&1 < /dev/null & echo started" || true
+
 echo "  waiting for the guest to finish booting (timeout ${BOOT_TIMEOUT}s)"
 deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
 
@@ -111,6 +123,7 @@ probe() {
 guest_ready() {
     # fast path
     if [ "$(probe 'getprop sys.boot_completed')" = "1" ]; then
+        READY_PATH="property"
         return 0
     fi
     # TCG path: property empty; require the real framework services. dumpsys
@@ -123,9 +136,14 @@ guest_ready() {
     activity="$(probe 'dumpsys activity | head -1')"
     case "$activity" in ''|*"Can't find service"*|*"Can.t find service"*) return 1 ;; esac
     packages="$(probe 'pm list packages | wc -l' | tr -dc '0-9')"
-    [ "${packages:-0}" -gt 0 ]
+    if [ "${packages:-0}" -gt 0 ]; then
+        READY_PATH="services"
+        return 0
+    fi
+    return 1
 }
 
+READY_PATH=""
 while :; do
     if guest_ready; then
         echo "  boot completed"
@@ -138,6 +156,100 @@ while :; do
     fi
     sleep 10
 done
+
+# --- framework-stability gate -------------------------------------------------
+# Readiness is INSTANTANEOUS: it says the framework answered once. Under TCG the
+# framework Watchdog kills system_server every few minutes (runs #5-#7), so a
+# guest that answered at the predicate can be dead by the time the lane drives
+# it. This gate measures a DURATION instead: the same system_server pid must be
+# observed across a continuous window before the lane may touch the guest.
+#
+#   FIPS_QEMU_STABILITY_INTERVAL  seconds between probes   (default 30)
+#   FIPS_QEMU_STABILITY_WINDOW    seconds the pid must hold (default 300)
+#   FIPS_QEMU_STABILITY_TIMEOUT   give up after this many s (default 4200)
+#
+# A framework that restarts resets the window; a guest that can never hold the
+# same pid for the window is refused (exit 8) with the reason named, instead of
+# letting the lane discover `Can't find service: package` after an hour.
+STABILITY_INTERVAL="${FIPS_QEMU_STABILITY_INTERVAL:-30}"
+STABILITY_WINDOW="${FIPS_QEMU_STABILITY_WINDOW:-300}"
+STABILITY_TIMEOUT="${FIPS_QEMU_STABILITY_TIMEOUT:-4200}"
+STABILITY_EVIDENCE="${RESULTS}/guest-stability.txt"
+# Only the TCG services path needs the duration gate. A guest that reported
+# sys.boot_completed=1 has already passed its own framework's boot check (KVM,
+# or an image that sets it) and is not Watchdog-killed.
+if [ "$READY_PATH" = "services" ]; then
+    {
+        echo "# framework-stability gate"
+        echo "# interval=${STABILITY_INTERVAL}s window=${STABILITY_WINDOW}s timeout=${STABILITY_TIMEOUT}s"
+    } >> "$STABILITY_EVIDENCE"
+    stable_pid=""
+    stable_since=0
+    stability_start=$(date +%s)
+    restarts=0
+    unmeasurable=0
+    while :; do
+        pid="$(probe 'pidof system_server')"
+        now=$(date +%s)
+        fields="$(probe 'dumpsys window | head -1')"
+        framework_up=1
+        case "$fields" in
+            ''|*"Can't find service"*|*"Can.t find service"*) framework_up=0 ;;
+        esac
+        [ "$framework_up" = 1 ] || pid=""
+        echo "PROBE t=$((now - stability_start))s pid=${pid:-none}" >> "$STABILITY_EVIDENCE"
+        if [ -z "$pid" ] && [ "$framework_up" = 1 ]; then
+            # The framework is answering but `pidof` returned nothing: the
+            # pid cannot be read (a minimal guest shell without pidof, or a
+            # host double that does not model it). A real dead system_server
+            # fails `dumpsys window` too, so this pair is a measurement gap,
+            # not a restart — say so and fall back to the readiness signal.
+            unmeasurable=$((unmeasurable + 1))
+            if [ "$unmeasurable" -ge 1 ]; then
+                echo "UNMEASURABLE pidof system_server returned nothing while the framework answered; stability gate skipped" >> "$STABILITY_EVIDENCE"
+                echo "  WARNING: pidof system_server unavailable; framework-stability gate skipped" >&2
+                break
+            fi
+            sleep "$STABILITY_INTERVAL"
+            continue
+        fi
+        unmeasurable=0
+        if [ -n "$pid" ]; then
+            if [ "$pid" != "$stable_pid" ]; then
+                if [ -n "$stable_pid" ]; then
+                    restarts=$((restarts + 1))
+                    echo "RESET t=$((now - stability_start))s ${stable_pid}->${pid} (system_server restarted)" >> "$STABILITY_EVIDENCE"
+                fi
+                stable_pid="$pid"
+                stable_since="$now"
+            fi
+            if [ $((now - stable_since)) -ge "$STABILITY_WINDOW" ]; then
+                echo "STABLE pid=${stable_pid} held=$((now - stable_since))s" >> "$STABILITY_EVIDENCE"
+                echo "  framework stable (system_server pid ${stable_pid} held ${STABILITY_WINDOW}s)"
+                break
+            fi
+        else
+            if [ -n "$stable_pid" ]; then
+                restarts=$((restarts + 1))
+                echo "RESET t=$((now - stability_start))s ${stable_pid}->none (system_server gone)" >> "$STABILITY_EVIDENCE"
+            fi
+            stable_pid=""
+            stable_since=0
+        fi
+        if [ $((now - stability_start)) -ge "$STABILITY_TIMEOUT" ]; then
+            {
+                echo "start-guest: the guest's system_server did not stay up for ${STABILITY_WINDOW}s"
+                echo "start-guest: observed ${restarts} system_server restart(s) in ${STABILITY_TIMEOUT}s"
+                echo "start-guest: under TCG the framework Watchdog keeps its fixed deadline and"
+                echo "start-guest: SIGKILLs system_server (symptom: cmd: Can't find service: package)."
+                echo "start-guest: see ${STABILITY_EVIDENCE} and docs/qemu-android-fips-lane.md."
+            } >&2
+            echo "UNSTABLE timeout=${STABILITY_TIMEOUT}s restarts=${restarts} last=${stable_pid:-none}" >> "$STABILITY_EVIDENCE"
+            exit 8
+        fi
+        sleep "$STABILITY_INTERVAL"
+    done
+fi
 
 # --- TCG timeout-multiplier gate ---------------------------------------------
 # Under -accel off the guest is 10-50x slower than native, but Android's
